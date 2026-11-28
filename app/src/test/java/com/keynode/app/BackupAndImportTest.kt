@@ -29,6 +29,29 @@ class BackupAndImportTest {
 
 
     @Test
+    fun workbookCalculatesColumnWidthsFromLongestValues() {
+        val entry = Entry(
+            title = "Short title",
+            site = "https://example.org/a-very-long-path/that-should-expand-the-url-column",
+            username = "long-user-name@example.org",
+            password = "A-very-long-password-value-123456",
+            note = "first line\nsecond longer note line"
+        )
+        val bytes = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(entry), it) }.toByteArray()
+        val sheet = ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            var content = ""
+            while (true) {
+                val item = zip.nextEntry ?: break
+                if (item.name == "xl/worksheets/sheet1.xml") content = zip.readBytes().toString(Charsets.UTF_8)
+            }
+            content
+        }
+        assertTrue("XLSX must include explicit per-column widths", sheet.contains("<cols>"))
+        assertTrue("URL column should be wider than the minimum", Regex("<col min=\"2\" max=\"2\" width=\"[3-6][0-9]\"").containsMatchIn(sheet))
+        assertTrue("Column width definitions should be persisted", sheet.contains("customWidth=\"1\""))
+    }
+
+    @Test
     fun importRemainsCompatibleWithFiveColumnPreTotpWorkbooks() {
         val source = ByteArrayOutputStream().also {
             ExcelWorkbook.write(listOf(Entry(title = "Old", site = "https://example.org", username = "u", password = "p", note = "legacy note")), it)

@@ -32,6 +32,8 @@ class PasskeyFlowActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Credential operations must not appear in screenshots or task-switcher snapshots.
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         if (android.os.Build.VERSION.SDK_INT < 34) return cancel("Passkeys доступны на Android 14 и новее")
         when (intent.action) {
             KeyNodeCredentialProviderService.ACTION_CREATE -> beginCreate()

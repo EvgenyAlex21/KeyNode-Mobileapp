@@ -51,15 +51,35 @@ object ExcelWorkbook {
                 </Relationships>
             """.trimIndent())
 
-            val rows = buildString {
-                append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
-                appendRow(1, headers)
-                entries.forEachIndexed { index, entry ->
-                    appendRow(index + 2, listOf(
+            val worksheetRows = buildList {
+                add(headers)
+                entries.forEach { entry ->
+                    add(listOf(
                         entry.title, entry.site, entry.username, entry.password,
                         entry.note, entry.totpSecret, entry.type.name, entry.folderName, entry.collectionName
                     ))
                 }
+            }
+            // Excel column width is specified in character units. Measure the longest
+            // visible line in each column, add a small margin, and cap very long secrets/URLs
+            // so one cell cannot make the whole worksheet impractically wide.
+            val columnWidths = headers.indices.map { column ->
+                val longest = worksheetRows.maxOfOrNull { row ->
+                    row.getOrNull(column).orEmpty().lineSequence().maxOfOrNull { it.length } ?: 0
+                } ?: headers[column].length
+                (longest + 2).coerceIn(12, 64)
+            }
+            val rows = buildString {
+                append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><cols>")
+                columnWidths.forEachIndexed { index, width ->
+                    val excelColumn = index + 1
+                    append("<col min=\"").append(excelColumn)
+                        .append("\" max=\"").append(excelColumn)
+                        .append("\" width=\"").append(width)
+                        .append("\" bestFit=\"1\" customWidth=\"1\"/>")
+                }
+                append("</cols><sheetData>")
+                worksheetRows.forEachIndexed { index, row -> appendRow(index + 1, row) }
                 append("</sheetData></worksheet>")
             }
             require(rows.toByteArray(Charsets.UTF_8).size <= MAX_UNCOMPRESSED_BYTES - 64 * 1024) {

@@ -5,12 +5,15 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.provider.OpenableColumns
 import android.view.WindowManager
+import android.widget.Toast
 import android.util.Log
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.animateContentSize
@@ -140,6 +143,9 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // FLAG_SECURE blocks screenshots, screen recording and task-switcher snapshots.
+        // Keep it enabled for the full lifetime of the password-vault activity.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, true)
         setContent { KeyNodeApp() }
     }
@@ -660,15 +666,9 @@ fun KeyNodeApp() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                "text/csv",
-                "text/plain",
-                "application/csv",
-                "application/zip",
-                "application/octet-stream",
-                "application/x-keynode-backup"
-            ))
+            // Do not filter by provider MIME metadata: Android/OEM file managers often label
+            // .csv as text/plain, application/vnd.ms-excel or octet-stream. The importer
+            // validates the selected content itself, so all document types remain selectable.
         }
         runCatching {
             activity.launchDocumentActivity(intent, REQUEST_IMPORT_BACKUP) { resultCode, data ->
@@ -1002,6 +1002,60 @@ fun KeyNodeApp() {
             } finally {
                 dataKey?.fill(0)
                 authBusy = false
+            }
+        }
+    }
+
+    // Hardware/system Back follows the in-app navigation stack. On the vault root,
+    // require a deliberate second press before finishing the activity.
+    var lastBackPressAt by remember { mutableLongStateOf(0L) }
+    BackHandler(enabled = !showExportDialog && !showWipeDialog && !showImportPasswordDialog) {
+        var navigatedBack = true
+        if (unlocked) {
+            when (page) {
+                Page.EDITOR -> {
+                    editing = null
+                    entryGroupPreset = null
+                    page = editorReturnPage
+                }
+                Page.DETAIL -> {
+                    page = detailReturnPage
+                    selected = null
+                }
+                Page.GROUP_DETAIL -> {
+                    page = Page.GROUPS
+                    openedGroup = null
+                }
+                Page.PASSKEYS -> page = Page.SETTINGS
+                Page.SETTINGS, Page.SECURITY, Page.GROUPS -> page = Page.VAULT
+                Page.VAULT -> navigatedBack = false
+            }
+        } else {
+            when (authScreen) {
+                AuthScreen.RECOVERY, AuthScreen.RESET_PIN, AuthScreen.UPGRADE_KEY -> {
+                    authScreen = AuthScreen.LOGIN
+                    showRecoveryInput = false
+                    error = ""
+                }
+                AuthScreen.REGISTER -> {
+                    if (profiles.isNotEmpty()) {
+                        authScreen = AuthScreen.LOGIN
+                        error = ""
+                    } else navigatedBack = false
+                }
+                AuthScreen.LOGIN -> navigatedBack = false
+            }
+        }
+        if (navigatedBack) {
+            lastBackPressAt = 0L
+        } else {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastBackPressAt <= 1_800L) {
+                lastBackPressAt = 0L
+                activity.finish()
+            } else {
+                lastBackPressAt = now
+                Toast.makeText(context, "Нажмите ещё раз, чтобы выйти из KeyNode", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -1536,7 +1590,7 @@ fun KeyNodeApp() {
                                 style = MaterialTheme.typography.bodyMedium
                             )
                             Text(
-                                "Если у вас нет резервной копии .kbx, восстановить данные будет невозможно.",
+                                "Если у вас нет резервной копии .kbx или .xlsx, восстановить данные будет невозможно.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error
                             )
@@ -3116,6 +3170,11 @@ private fun SecurityCheckContent(
     val breachEntries = remember(entries, breachResults) {
         entries.filter { breachResults.containsKey(it.id) }
     }
+    val compromisedEntries = remember(breachEntries, breachResults) {
+        breachEntries.filter { breachResults[it.id]?.compromised == true }
+    }
+    var showAllBreaches by remember(entries) { mutableStateOf(false) }
+    var showAllFindings by remember(entries) { mutableStateOf(false) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -3192,29 +3251,54 @@ private fun SecurityCheckContent(
                             Spacer(Modifier.width(8.dp))
                             Text(if (breachCheckBusy) "Проверяем…" else "Проверить утечки")
                         }
-                        if (breachEntries.isNotEmpty()) {
+                        if (breachResults.isEmpty()) {
+                            Text(
+                                "Проверка ещё не запускалась. Результаты появятся здесь после проверки.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        } else if (compromisedEntries.isEmpty()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Совпадений не найдено среди ${breachEntries.size} проверенных записей.",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        } else {
                             HorizontalDivider()
-                            breachEntries.forEachIndexed { index, entry ->
+                            Text("Найденные совпадения · ${compromisedEntries.size}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.error)
+                            val visibleBreaches = if (showAllBreaches) compromisedEntries else compromisedEntries.take(5)
+                            visibleBreaches.forEachIndexed { index, entry ->
                                 val result = breachResults[entry.id] ?: return@forEachIndexed
                                 Row(
-                                    Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                    Modifier.fillMaxWidth().padding(vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        if (result.compromised) Icons.Default.Warning else Icons.Default.CheckCircle,
-                                        contentDescription = null,
-                                        tint = if (result.compromised) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                    Icon(Icons.Default.Warning, contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
                                     Text(entry.title, Modifier.weight(1f).padding(horizontal = 9.dp),
                                         maxLines = 1, style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        if (result.compromised) "${result.prevalence} раз" else "Не найден",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (result.compromised) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                                    )
+                                    Text("${result.prevalence} раз", style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error)
                                 }
-                                if (index != breachEntries.lastIndex) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                if (index != visibleBreaches.lastIndex) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                }
+                            }
+                            if (compromisedEntries.size > 5) {
+                                TextButton(onClick = { showAllBreaches = !showAllBreaches },
+                                    modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (showAllBreaches) "Свернуть список" else "Показать все совпадения (${compromisedEntries.size})")
+                                }
+                            }
+                            val cleanCount = breachEntries.size - compromisedEntries.size
+                            if (cleanCount > 0) {
+                                Text("Не найдено совпадений: $cleanCount записей",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
@@ -3261,7 +3345,8 @@ private fun SecurityCheckContent(
                     }
                 }
             } else {
-                items(report.findings, key = { it.entryId }) { finding ->
+                val visibleFindings = if (showAllFindings) report.findings else report.findings.take(5)
+                items(visibleFindings, key = { it.entryId }) { finding ->
                     val reasons = finding.reasons.map { reason ->
                         when (reason) {
                             PasswordFindingReason.SHORT -> "Короче 12 символов"
@@ -3272,14 +3357,14 @@ private fun SecurityCheckContent(
                     }
                     Row(
                         Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                            .padding(horizontal = 13.dp, vertical = 11.dp),
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(Icons.Default.Warning, contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
-                        Column(Modifier.weight(1f).padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(finding.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
                                 maxLines = 1)
                             Text(reasons.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
@@ -3287,6 +3372,13 @@ private fun SecurityCheckContent(
                         }
                         Text(reasons.size.toString(), style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (report.findings.size > 5) {
+                    item {
+                        TextButton(onClick = { showAllFindings = !showAllFindings }, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (showAllFindings) "Свернуть список" else "Показать все проблемы (${report.findings.size})")
+                        }
                     }
                 }
             }
@@ -3822,17 +3914,36 @@ private fun EntryEditorScreen(
                     Column(Modifier.fillMaxWidth().padding(17.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Тип записи", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                             color = colors.onPrimaryContainer)
-                        Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                            Button(
-                                onClick = { type = EntryType.LOGIN; validation = "" },
-                                modifier = Modifier.weight(1f).animateContentSize(),
-                                colors = ButtonDefaults.buttonColors(containerColor = loginButtonColor, contentColor = loginContentColor)
-                            ) { Text("Логин и пароль") }
-                            Button(
-                                onClick = { type = EntryType.SECURE_NOTE; validation = "" },
-                                modifier = Modifier.weight(1f).animateContentSize(),
-                                colors = ButtonDefaults.buttonColors(containerColor = noteButtonColor, contentColor = noteContentColor)
-                            ) { Text("Заметка") }
+                        if (old == null) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                                Button(
+                                    onClick = { type = EntryType.LOGIN; validation = "" },
+                                    modifier = Modifier.weight(1f).animateContentSize(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = loginButtonColor, contentColor = loginContentColor)
+                                ) { Text("Логин и пароль") }
+                                Button(
+                                    onClick = { type = EntryType.SECURE_NOTE; validation = "" },
+                                    modifier = Modifier.weight(1f).animateContentSize(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = noteButtonColor, contentColor = noteContentColor)
+                                ) { Text("Заметка") }
+                            }
+                        } else {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = colors.surfaceContainerHigh
+                            ) {
+                                Row(Modifier.padding(horizontal = 14.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        if (type == EntryType.LOGIN) "Логин и пароль" else "Заметка",
+                                        modifier = Modifier.weight(1f),
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.onSurface
+                                    )
+                                    Text("Тип нельзя изменить", style = MaterialTheme.typography.labelSmall,
+                                        color = colors.onSurfaceVariant)
+                                }
+                            }
                         }
                     }
                 }
