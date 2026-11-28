@@ -19,8 +19,6 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-/** Per-profile encrypted local store. The database filename and Keystore alias are
- * derived from the normalized profile id; profile names never enter SQL identifiers. */
 class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) : SQLiteOpenHelper(
     context.applicationContext,
     "vault_${profileToken(profileId)}.db",
@@ -212,7 +210,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         attachmentIds.forEach(::deleteAttachmentFile)
     }
 
-    /** Deletes several selected records in one database transaction and removes their encrypted files. */
     fun deleteEntries(ids: Set<Long>) {
         val safeIds = ids.filter { it > 0L }.toSet()
         if (safeIds.isEmpty()) return
@@ -234,7 +231,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         attachmentIds.forEach(::deleteAttachmentFile)
     }
 
-    /** Appends browser/password-manager imports without clearing the existing vault or its attachments. */
     fun appendImported(importedEntries: List<Entry>): Pair<Int, Int> {
         require(importedEntries.size <= 5_000) { "Превышен лимит импортируемых записей: 5000" }
         val existingKeys = list().mapTo(HashSet()) { importDedupeKey(it) }
@@ -318,7 +314,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         return newId
     }
 
-    /** Creates a complete backup snapshot. Call only after the user has authenticated and explicitly requested export. */
     fun snapshotForBackup(): VaultBackupArchive.Snapshot {
         val entries = list()
         val folders = listGroups(GroupKind.FOLDER).map { it.name }
@@ -343,7 +338,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         }
     }
 
-    /** Atomically replaces vault records from a fully validated decrypted archive. Attachment files are staged first. */
     fun replaceFromBackup(snapshot: VaultBackupArchive.Snapshot) {
         VaultBackupArchive.validate(snapshot)
         val oldAttachmentIds = mutableListOf<String>()
@@ -488,7 +482,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         return result
     }
 
-    /** Decrypts into a bounded byte array; authentication tag is validated before bytes are returned. */
     fun decryptAttachment(id: String): Pair<AttachmentInfo, ByteArray> {
         val metadata = readableDatabase.rawQuery(
             "SELECT id,entry_id,file_name,mime_type,byte_size FROM attachments WHERE id=?", arrayOf(id)
@@ -530,7 +523,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         return passkey.copy(id = id, privateKeyPkcs8 = passkey.privateKeyPkcs8.clone(), publicKeySpki = passkey.publicKeySpki.clone())
     }
 
-    /** Metadata-only passkey query. Private keys are never decrypted during provider discovery. */
     fun listPasskeySummaries(rpId: String? = null): List<PasskeySummary> {
         val result = mutableListOf<PasskeySummary>()
         readableDatabase.rawQuery(
@@ -554,7 +546,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         return result
     }
 
-    /** Decrypt exactly one private key only after the caller has passed the biometric gate. */
     fun getPasskey(id: String): PasskeyCredential? = readableDatabase.rawQuery(
         "SELECT id,rp_id,credential_id,user_handle,user_name,display_name,private_key,public_key,created_at,sign_count FROM passkeys WHERE id=?",
         arrayOf(id)
@@ -585,7 +576,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
 
     fun deletePasskey(id: String) { writableDatabase.delete("passkeys", "id=?", arrayOf(id)) }
 
-    /** Preserve data created by the first single-profile prototype when upgrading. */
     private fun migrateLegacySingleProfileIfNeeded() {
         val legacyPrefs = appContext.getSharedPreferences("kn", Context.MODE_PRIVATE)
         val oldUser = ProfileAuth.normalizeProfile(legacyPrefs.getString("user", "") ?: "")
@@ -674,7 +664,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         return generator.generateKey()
     }
 
-    /** Zeroes the in-memory DEK and closes SQLite handles when the vault is locked. */
     fun closeAndClear() {
         if (!cleared) {
             close()
@@ -683,7 +672,6 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         }
     }
 
-    /** A short-lived copy used only to re-wrap the DEK after changing a profile credential. */
     fun copyDataKeyForRewrap(): ByteArray {
         check(!cleared) { "Хранилище закрыто" }
         return masterKeyMaterial?.clone() ?: error("Legacy vault key is not exportable")
@@ -743,8 +731,6 @@ data class Entry(
     val collectionName: String = ""
 )
 
-
-/** In-process hint only. Never stores DEKs or credentials; used to avoid reopening a locked vault in provider query phase. */
 object VaultSession {
     @Volatile private var activeProfileId: String? = null
     @Volatile private var activeVault: Vault? = null

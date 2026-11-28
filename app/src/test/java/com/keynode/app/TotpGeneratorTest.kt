@@ -5,7 +5,6 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class TotpGeneratorTest {
-    // RFC 6238 Appendix B SHA-1 test vector at T=59 seconds.
     @Test fun rfc6238Sha1VectorMatches() {
         val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
         assertEquals("287082", TotpGenerator.current(secret, 59_000L).value)

@@ -59,7 +59,7 @@ class PasskeyProtocolTest {
         val payload = response.getJSONObject("response")
         val authData = PasskeyProtocol.decodeBase64Url(payload.getString("authenticatorData"))
         assertEquals(37, authData.size)
-        assertEquals(5, authData[32].toInt() and 0xff) // UP + UV
+        assertEquals(5, authData[32].toInt() and 0xff) 
         assertTrue(authData.copyOfRange(33, 37).contentEquals(byteArrayOf(0, 0, 0, 1)))
         val clientData = PasskeyProtocol.decodeBase64Url(payload.getString("clientDataJSON"))
         val clientJson = JSONObject(clientData.toString(Charsets.UTF_8))

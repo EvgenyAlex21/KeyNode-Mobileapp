@@ -24,11 +24,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
 import javax.crypto.Cipher
 
-/**
- * Secure confirmation screen for credentials captured by Android's Autofill SaveRequest.
- * The service never writes plaintext credentials directly to the vault: this Activity requires
- * explicit source confirmation and then unwraps the DEK with PIN or an auth-per-use biometric key.
- */
+
 class AutofillSaveActivity : FragmentActivity() {
     private lateinit var profile: String
     private lateinit var title: String
@@ -43,7 +39,6 @@ class AutofillSaveActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Autofill screens may temporarily render usernames, passwords and recovery prompts.
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         profile = intent.getStringExtra(EXTRA_PROFILE)?.let(ProfileAuth::normalizeProfile)
             ?: return cancel("Профиль не указан")
@@ -139,7 +134,7 @@ class AutofillSaveActivity : FragmentActivity() {
             isSingleLine = true
         }
         val validationText = TextView(this).apply {
-            text = "Введите PIN длиной 4–8 цифр"
+            text = "Введите PIN-код"
             textSize = 12f
             setTextColor(getColor(android.R.color.holo_red_dark))
             setPadding(0, (4 * resources.displayMetrics.density).toInt(), 0, 0)
@@ -157,7 +152,7 @@ class AutofillSaveActivity : FragmentActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val candidate = s?.toString().orEmpty()
                 val valid = candidate.length in 4..8 && candidate.all(Char::isDigit)
-                validationText.text = if (valid) "✓ PIN допустим" else "Введите PIN длиной 4–8 цифр"
+                validationText.text = if (valid) "✓" else "PIN-код"
                 validationText.setTextColor(getColor(if (valid) android.R.color.holo_green_dark else android.R.color.holo_red_dark))
             }
             override fun afterTextChanged(s: Editable?) = Unit
@@ -174,7 +169,7 @@ class AutofillSaveActivity : FragmentActivity() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val pin = input.text?.toString().orEmpty()
                 if (pin.length !in 4..8 || pin.any { !it.isDigit() }) {
-                    validationText.text = "Введите PIN длиной 4–8 цифр"
+                    validationText.text = "Введите PIN-код"
                     validationText.setTextColor(getColor(android.R.color.holo_red_dark))
                     input.requestFocus()
                     return@setOnClickListener
@@ -183,22 +178,34 @@ class AutofillSaveActivity : FragmentActivity() {
                 checkingPin = true
                 val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 button.isEnabled = false
-                val salt = prefs.getString(prefKey("pin_salt"), "").orEmpty()
-                val hash = prefs.getString(prefKey("pin_hash"), "").orEmpty()
-                val iterations = prefs.getString(prefKey("pin_iterations"), "210000")?.toIntOrNull() ?: 210000
                 lifecycleScope.launch {
-                    val key = runCatching {
-                        withContext(Dispatchers.Default) {
-                            if (!ProfileAuth.matches(pin, salt, hash, iterations)) null
-                            else ProfileKeyProtection.unlockWithPin(this@AutofillSaveActivity, profile, pin)
+                    val verification = runCatching {
+                        withContext(Dispatchers.IO) {
+                            if (!ProfileKeyProtection.matchesPinCredential(this@AutofillSaveActivity, profile, pin)) null
+                            else ProfileKeyProtection.unlockWithPin(this@AutofillSaveActivity, profile, pin).also { dataKey ->
+                                if (ProfileKeyProtection.needsPinVerifierUpgrade(this@AutofillSaveActivity, profile)) {
+                                    try {
+                                        ProfileKeyProtection.upgradePinVerifier(this@AutofillSaveActivity, profile, pin)
+                                    } catch (error: Throwable) {
+                                        dataKey.fill(0)
+                                        throw error
+                                    }
+                                }
+                            }
                         }
-                    }.getOrNull()
+                    }
+                    val key = verification.getOrNull()
                     if (isFinishing || !dialog.isShowing) {
                         key?.fill(0)
                         return@launch
                     }
                     checkingPin = false
                     button.isEnabled = true
+                    if (verification.isFailure) {
+                        dialog.dismiss()
+                        cancel("Не удалось проверить PIN через Android Keystore. Откройте KeyNode и проверьте состояние профиля.")
+                        return@launch
+                    }
                     if (key != null) {
                         prefs.edit().putLong(prefKey("failed_attempts"), 0L).putLong(prefKey("locked_until"), 0L).apply()
                         dialog.dismiss()

@@ -11,11 +11,6 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
 
-/**
- * Opt-in check against HIBP Pwned Passwords range API.
- * Only the first five hexadecimal SHA-1 characters leave this device (k-anonymity).
- * The password, full SHA-1, username and account URL are never sent.
- */
 object PwnedPasswords {
     data class Result(val compromised: Boolean, val prevalence: Long, val checkedAtMillis: Long = System.currentTimeMillis())
 
@@ -27,7 +22,6 @@ object PwnedPasswords {
             val suffix = sha1.substring(5)
             checkRange(prefix, suffix)
         } finally {
-            // This API consumes the provided mutable buffer so callers can avoid retaining it.
             password.fill('\u0000')
         }
     }
@@ -58,7 +52,6 @@ object PwnedPasswords {
             }
             val count = split[1].toLongOrNull() ?: throw IllegalArgumentException("Некорректное число совпадений")
             require(count >= 0) { "Некорректное число совпадений" }
-            // Add-Padding responses contain synthetic records with count 0; ignore them.
             if (count > 0 && split[0].equals(suffix, ignoreCase = true)) {
                 found = true
                 prevalence = count
@@ -76,7 +69,7 @@ object PwnedPasswords {
             instanceFollowRedirects = false
             useCaches = false
             setRequestProperty("Add-Padding", "true")
-            setRequestProperty("User-Agent", "KeyNode-Android/1.8.1")
+            setRequestProperty("User-Agent", "KeyNode-Android/1.0.0")
             setRequestProperty("Accept", "text/plain")
         }
         try {

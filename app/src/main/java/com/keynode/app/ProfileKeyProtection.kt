@@ -3,20 +3,18 @@ package com.keynode.app
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.Mac
 import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 
-/**
- * Protects one random AES-256 vault DEK with two independent passcode-derived wrapping keys
- * (PIN and recovery phrase) and, when explicitly enabled, an auth-per-use Android Keystore key.
- * The DEK is only returned to the caller after PIN/recovery verification or successful
- * BiometricPrompt authentication with the matching CryptoObject.
- */
 object ProfileKeyProtection {
     private const val PREFS = "keynode_profiles"
     private const val KEYSTORE = "AndroidKeyStore"
@@ -24,11 +22,13 @@ object ProfileKeyProtection {
     private const val TAG_BITS = 128
     private const val IV_BYTES = 12
     private const val ITERATIONS = VaultKeyCrypto.DEFAULT_ITERATIONS
+    private const val KEYED_VERIFIER_VERSION = "2"
 
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private fun prefix(profile: String) = "${Vault.profileToken(profile)}."
     private fun aad(profile: String, purpose: String) = "KeyNode:${Vault.profileToken(profile)}:$purpose:v1".toByteArray(Charsets.UTF_8)
     private fun bioAlias(profile: String) = "KeyNodeBio_${Vault.profileToken(profile)}"
+    private fun verifierAlias(profile: String) = "KeyNodeVerifier_${Vault.profileToken(profile)}"
 
     fun hasPinWrap(context: Context, profile: String): Boolean =
         prefs(context).contains(prefix(profile) + "vault_pin_wrap")
@@ -36,9 +36,15 @@ object ProfileKeyProtection {
     fun hasBiometricWrap(context: Context, profile: String): Boolean =
         prefs(context).contains(prefix(profile) + "vault_bio_wrap")
 
-    /** New profile: create a fresh DEK and wrap it independently for PIN and recovery. */
-    fun createProfileKey(context: Context, profile: String, pin: String, recoveryCode: String): ByteArray {
-        require(pin.length in 4..8 && pin.all(Char::isDigit)) { "PIN must contain 4–8 digits" }
+    fun createProfileKey(
+        context: Context,
+        profile: String,
+        pin: String,
+        recoveryCode: String,
+        allowLegacyShortPin: Boolean = false
+    ): ByteArray {
+        val allowedPinLength = if (allowLegacyShortPin) pin.length in 4..8 else pin.length in 6..8
+        require(allowedPinLength && pin.all(Char::isDigit)) { "PIN must contain 6–8 digits" }
         require(recoveryCode.length >= 8) { "Recovery code must contain at least 8 characters" }
         val dataKey = VaultKeyCrypto.randomDataKey()
         try {
@@ -56,17 +62,17 @@ object ProfileKeyProtection {
                 recoveryWrapped.fill(0)
             }
             val p = prefix(profile)
-            val verifierPinSalt = ProfileAuth.newSalt()
-            val verifierRecoverySalt = ProfileAuth.newSalt()
-            val verifierPinHash = ProfileAuth.hashSecret(pin, verifierPinSalt)
-            val verifierRecoveryHash = ProfileAuth.hashSecret(recoveryCode, verifierRecoverySalt)
+            val pinVerifier = createKeyedVerifier(profile, "pin", pin)
+            val recoveryVerifier = createKeyedVerifier(profile, "recovery", recoveryCode)
             prefs(context).edit()
-                .putString(p + "pin_salt", verifierPinSalt)
-                .putString(p + "pin_hash", verifierPinHash)
-                .putString(p + "pin_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
-                .putString(p + "recovery_salt", verifierRecoverySalt)
-                .putString(p + "recovery_hash", verifierRecoveryHash)
-                .putString(p + "recovery_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
+                .putString(p + "pin_salt", pinVerifier.salt)
+                .putString(p + "pin_hash", pinVerifier.hash)
+                .putString(p + "pin_iterations", pinVerifier.iterations.toString())
+                .putString(p + "pin_verifier_version", KEYED_VERIFIER_VERSION)
+                .putString(p + "recovery_salt", recoveryVerifier.salt)
+                .putString(p + "recovery_hash", recoveryVerifier.hash)
+                .putString(p + "recovery_iterations", recoveryVerifier.iterations.toString())
+                .putString(p + "recovery_verifier_version", KEYED_VERIFIER_VERSION)
                 .putString(p + "vault_pin_salt", Base64.encodeToString(pinSalt, Base64.NO_WRAP))
                 .putString(p + "vault_pin_wrap", Base64.encodeToString(pinSealed, Base64.NO_WRAP))
                 .putString(p + "vault_pin_iterations", ITERATIONS.toString())
@@ -83,12 +89,6 @@ object ProfileKeyProtection {
         }
     }
 
-    /**
-     * One-time upgrade for profiles encrypted by the pre-1.6 scheme. The old vault is read
-     * using its existing Android Keystore key, then every record is re-encrypted with a new
-     * random DEK before the old alias is removed. Both PIN and recovery wrappers are created.
-     * A recovery phrase is required here so the upgrade cannot silently break recovery.
-     */
     fun migrateLegacyVault(context: Context, profile: String, pin: String, recoveryCode: String): ByteArray {
         val legacyVault = Vault(context, profile)
         val entries = try { legacyVault.list() } finally { legacyVault.close() }
@@ -97,10 +97,12 @@ object ProfileKeyProtection {
         val oldPinSalt = oldPrefs.getString(p + "pin_salt", null)
         val oldPinHash = oldPrefs.getString(p + "pin_hash", null)
         val oldPinIterations = oldPrefs.getString(p + "pin_iterations", null)
+        val oldPinVerifierVersion = oldPrefs.getString(p + "pin_verifier_version", null)
         val oldRecoverySalt = oldPrefs.getString(p + "recovery_salt", null)
         val oldRecoveryHash = oldPrefs.getString(p + "recovery_hash", null)
         val oldRecoveryIterations = oldPrefs.getString(p + "recovery_iterations", null)
-        val dataKey = createProfileKey(context, profile, pin, recoveryCode)
+        val oldRecoveryVerifierVersion = oldPrefs.getString(p + "recovery_verifier_version", null)
+        val dataKey = createProfileKey(context, profile, pin, recoveryCode, allowLegacyShortPin = true)
         var committed = false
         try {
             val upgraded = Vault(context, profile, dataKey)
@@ -118,7 +120,6 @@ object ProfileKeyProtection {
                     deleteEntry("KeyNodeVault")
                 }
             }
-            // The old DB file is no longer authoritative after the atomic re-encryption.
             context.applicationContext.deleteDatabase("keynode.db")
             return dataKey
         } catch (t: Throwable) {
@@ -129,9 +130,11 @@ object ProfileKeyProtection {
                 if (oldPinSalt == null) editor.remove(p + "pin_salt") else editor.putString(p + "pin_salt", oldPinSalt)
                 if (oldPinHash == null) editor.remove(p + "pin_hash") else editor.putString(p + "pin_hash", oldPinHash)
                 if (oldPinIterations == null) editor.remove(p + "pin_iterations") else editor.putString(p + "pin_iterations", oldPinIterations)
+                if (oldPinVerifierVersion == null) editor.remove(p + "pin_verifier_version") else editor.putString(p + "pin_verifier_version", oldPinVerifierVersion)
                 if (oldRecoverySalt == null) editor.remove(p + "recovery_salt") else editor.putString(p + "recovery_salt", oldRecoverySalt)
                 if (oldRecoveryHash == null) editor.remove(p + "recovery_hash") else editor.putString(p + "recovery_hash", oldRecoveryHash)
                 if (oldRecoveryIterations == null) editor.remove(p + "recovery_iterations") else editor.putString(p + "recovery_iterations", oldRecoveryIterations)
+                if (oldRecoveryVerifierVersion == null) editor.remove(p + "recovery_verifier_version") else editor.putString(p + "recovery_verifier_version", oldRecoveryVerifierVersion)
                 editor.commit()
             }
             dataKey.fill(0)
@@ -167,60 +170,131 @@ object ProfileKeyProtection {
 
     data class CredentialVerifier(val salt: String, val hash: String, val iterations: Int)
 
-    /** Atomically update the PIN verifier and its independent wrapped-DEK record. */
+    fun matchesPinCredential(context: Context, profile: String, candidate: String): Boolean =
+        matchesCredential(context, profile, "pin", candidate)
+
+    fun matchesRecoveryCredential(context: Context, profile: String, candidate: String): Boolean =
+        matchesCredential(context, profile, "recovery", candidate)
+
+    fun needsPinVerifierUpgrade(context: Context, profile: String): Boolean =
+        prefs(context).getString(prefix(profile) + "pin_verifier_version", null) != KEYED_VERIFIER_VERSION
+
+    fun needsRecoveryVerifierUpgrade(context: Context, profile: String): Boolean =
+        prefs(context).getString(prefix(profile) + "recovery_verifier_version", null) != KEYED_VERIFIER_VERSION
+
+    fun upgradePinVerifier(context: Context, profile: String, pin: String) =
+        saveKeyedVerifier(context, profile, "pin", pin)
+
+    fun upgradeRecoveryVerifier(context: Context, profile: String, recoveryCode: String) =
+        saveKeyedVerifier(context, profile, "recovery", recoveryCode)
+
+    private fun matchesCredential(context: Context, profile: String, purpose: String, candidate: String): Boolean {
+        val p = prefix(profile)
+        val preferences = prefs(context)
+        val salt = preferences.getString(p + "${purpose}_salt", "").orEmpty()
+        val expected = preferences.getString(p + "${purpose}_hash", "").orEmpty()
+        val iterations = preferences.getString(p + "${purpose}_iterations", "210000")?.toIntOrNull() ?: 210000
+        if (salt.isBlank() || expected.isBlank()) return false
+        if (preferences.getString(p + "${purpose}_verifier_version", null) != KEYED_VERIFIER_VERSION) {
+            return ProfileAuth.matches(candidate, salt, expected, iterations)
+        }
+        val derived = ProfileAuth.deriveSecretBytes(candidate, salt, iterations)
+        return try {
+            val actual = calculateKeyedVerifier(profile, purpose, derived)
+            val expectedBytes = Base64.decode(expected, Base64.DEFAULT)
+            try { MessageDigest.isEqual(actual, expectedBytes) }
+            finally {
+                actual.fill(0)
+                expectedBytes.fill(0)
+            }
+        } finally {
+            derived.fill(0)
+        }
+    }
+
+    private fun createKeyedVerifier(profile: String, purpose: String, secret: String): CredentialVerifier {
+        getOrCreateVerifierKey(profile)
+        val salt = ProfileAuth.newSalt()
+        val iterations = ProfileAuth.CURRENT_ITERATIONS
+        val derived = ProfileAuth.deriveSecretBytes(secret, salt, iterations)
+        return try {
+            val verifier = calculateKeyedVerifier(profile, purpose, derived)
+            try {
+                CredentialVerifier(salt, Base64.encodeToString(verifier, Base64.NO_WRAP), iterations)
+            } finally { verifier.fill(0) }
+        } finally { derived.fill(0) }
+    }
+
+    private fun calculateKeyedVerifier(profile: String, purpose: String, derived: ByteArray): ByteArray {
+        val key = getVerifierKey(profile)
+        return Mac.getInstance("HmacSHA256").run {
+            init(key)
+            update(aad(profile, "credential-verifier:$purpose:v2"))
+            doFinal(derived)
+        }
+    }
+
+    private fun saveKeyedVerifier(context: Context, profile: String, purpose: String, secret: String) {
+        val verifier = createKeyedVerifier(profile, purpose, secret)
+        val p = prefix(profile)
+        val committed = prefs(context).edit()
+            .putString(p + "${purpose}_salt", verifier.salt)
+            .putString(p + "${purpose}_hash", verifier.hash)
+            .putString(p + "${purpose}_iterations", verifier.iterations.toString())
+            .putString(p + "${purpose}_verifier_version", KEYED_VERIFIER_VERSION)
+            .commit()
+        check(committed) { "Не удалось обновить защищённый verifier учётных данных" }
+    }
+
     fun updatePinCredential(context: Context, profile: String, dataKey: ByteArray, newPin: String): CredentialVerifier {
-        require(newPin.length in 4..8 && newPin.all(Char::isDigit)) { "PIN must contain 4–8 digits" }
-        val verifierSalt = ProfileAuth.newSalt()
-        val verifierHash = ProfileAuth.hashSecret(newPin, verifierSalt)
+        require(newPin.length in 6..8 && newPin.all(Char::isDigit)) { "PIN must contain 6–8 digits" }
+        val verifier = createKeyedVerifier(profile, "pin", newPin)
         val wrapSalt = VaultKeyCrypto.randomSalt()
         val wrapped = VaultKeyCrypto.wrapWithPasscode(dataKey, newPin.toCharArray(), wrapSalt, ITERATIONS, aad(profile, "pin"))
         val sealed = try { sealForDevice(context, profile, "pin", wrapped) } finally { wrapped.fill(0) }
         try {
             val p = prefix(profile)
             val committed = prefs(context).edit()
-                .putString(p + "pin_salt", verifierSalt)
-                .putString(p + "pin_hash", verifierHash)
-                .putString(p + "pin_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
+                .putString(p + "pin_salt", verifier.salt)
+                .putString(p + "pin_hash", verifier.hash)
+                .putString(p + "pin_iterations", verifier.iterations.toString())
+                .putString(p + "pin_verifier_version", KEYED_VERIFIER_VERSION)
                 .putString(p + "vault_pin_salt", Base64.encodeToString(wrapSalt, Base64.NO_WRAP))
                 .putString(p + "vault_pin_wrap", Base64.encodeToString(sealed, Base64.NO_WRAP))
                 .putString(p + "vault_pin_iterations", ITERATIONS.toString())
                 .commit()
             check(committed) { "Не удалось атомарно обновить PIN и ключ хранилища" }
-            return CredentialVerifier(verifierSalt, verifierHash, ProfileAuth.CURRENT_ITERATIONS)
+            return verifier
         } finally { sealed.fill(0) }
     }
 
-    /** Atomically update the recovery verifier and its independent wrapped-DEK record. */
     fun updateRecoveryCredential(context: Context, profile: String, dataKey: ByteArray, newRecovery: String): CredentialVerifier {
         require(newRecovery.length >= 8) { "Recovery code must contain at least 8 characters" }
-        val verifierSalt = ProfileAuth.newSalt()
-        val verifierHash = ProfileAuth.hashSecret(newRecovery, verifierSalt)
+        val verifier = createKeyedVerifier(profile, "recovery", newRecovery)
         val wrapSalt = VaultKeyCrypto.randomSalt()
         val wrapped = VaultKeyCrypto.wrapWithPasscode(dataKey, newRecovery.toCharArray(), wrapSalt, ITERATIONS, aad(profile, "recovery"))
         val sealed = try { sealForDevice(context, profile, "recovery", wrapped) } finally { wrapped.fill(0) }
         try {
             val p = prefix(profile)
             val committed = prefs(context).edit()
-                .putString(p + "recovery_salt", verifierSalt)
-                .putString(p + "recovery_hash", verifierHash)
-                .putString(p + "recovery_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
+                .putString(p + "recovery_salt", verifier.salt)
+                .putString(p + "recovery_hash", verifier.hash)
+                .putString(p + "recovery_iterations", verifier.iterations.toString())
+                .putString(p + "recovery_verifier_version", KEYED_VERIFIER_VERSION)
                 .putString(p + "vault_recovery_salt", Base64.encodeToString(wrapSalt, Base64.NO_WRAP))
                 .putString(p + "vault_recovery_wrap", Base64.encodeToString(sealed, Base64.NO_WRAP))
                 .putString(p + "vault_recovery_iterations", ITERATIONS.toString())
                 .commit()
             check(committed) { "Не удалось атомарно обновить секретный код и ключ хранилища" }
-            return CredentialVerifier(verifierSalt, verifierHash, ProfileAuth.CURRENT_ITERATIONS)
+            return verifier
         } finally { sealed.fill(0) }
     }
 
-    /** Create an auth-per-use cipher for first-time biometric enrollment. */
     fun prepareBiometricEncrypt(context: Context, profile: String): Cipher {
         val key = createOrGetBiometricKey(profile, replace = !hasBiometricWrap(context, profile))
-        // AAD is deliberately applied only after BiometricPrompt authenticates this cipher.
         return Cipher.getInstance(CIPHER).apply { init(Cipher.ENCRYPT_MODE, key) }
     }
 
-    /** Create an auth-per-use decryption cipher to pass to BiometricPrompt.CryptoObject. */
     fun prepareBiometricDecrypt(context: Context, profile: String): Cipher {
         check(hasBiometricWrap(context, profile)) { "Биометрический ключ не настроен" }
         val p = prefix(profile)
@@ -231,12 +305,10 @@ object ProfileKeyProtection {
         val key = getBiometricKey(profile)
         return Cipher.getInstance(CIPHER).apply {
             init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
-            // AAD is applied after successful BiometricPrompt authentication.
             cachedBiometricCiphertext.put(profile, ciphertext)?.fill(0)
         }
     }
 
-    /** Persist an encryption wrapper after the user authenticated the CryptoObject cipher. */
     fun finishBiometricEncrypt(context: Context, profile: String, authenticatedCipher: Cipher, dataKey: ByteArray) {
         authenticatedCipher.updateAAD(aad(profile, "biometric"))
         val encrypted = authenticatedCipher.iv + authenticatedCipher.doFinal(dataKey)
@@ -250,7 +322,6 @@ object ProfileKeyProtection {
         } finally { encrypted.fill(0) }
     }
 
-    /** Decrypts only with the Cipher returned by a successful CryptoObject authentication. */
     fun finishBiometricDecrypt(profile: String, authenticatedCipher: Cipher): ByteArray {
         val ciphertext = cachedBiometricCiphertext.remove(profile) ?: error("Biometric operation expired")
         try {
@@ -275,10 +346,8 @@ object ProfileKeyProtection {
         cancelPendingBiometric(profile)
     }
 
-    /** Called when biometric enrollment invalidated the key; user must fall back to PIN. */
     fun clearInvalidBiometric(context: Context, profile: String) = removeBiometric(context, profile)
 
-    /** Permanently remove all Keystore and preference material for a profile. */
     fun wipeProfile(context: Context, profile: String) {
         val normalized = ProfileAuth.normalizeProfile(profile)
         val p = prefix(normalized)
@@ -289,7 +358,6 @@ object ProfileKeyProtection {
             "vault_bio_wrap", "biometric",
             "recovery_salt", "recovery_hash", "recovery_iterations"
         ).forEach { editor.remove(p + it) }
-        // Also remove any other keys for this token prefix
         prefs(context).all.keys.filter { it.startsWith(p) }.forEach { editor.remove(it) }
         editor.commit()
         removeBiometric(context, normalized)
@@ -298,7 +366,8 @@ object ProfileKeyProtection {
             listOf(
                 "KeyNodeVault_${Vault.profileToken(normalized)}",
                 "KeyNodeSeal_${Vault.profileToken(normalized)}",
-                bioAlias(normalized)
+                bioAlias(normalized),
+                verifierAlias(normalized)
             ).forEach { alias ->
                 if (store.containsAlias(alias)) store.deleteEntry(alias)
             }
@@ -306,7 +375,6 @@ object ProfileKeyProtection {
         cancelPendingBiometric(normalized)
     }
 
-    /** A non-exportable device seal prevents offline PIN guessing from copied app files. */
     private fun sealForDevice(context: Context, profile: String, purpose: String, bytes: ByteArray): ByteArray {
         val key = getOrCreateDeviceSealKey(profile)
         val cipher = Cipher.getInstance(CIPHER)
@@ -329,25 +397,71 @@ object ProfileKeyProtection {
     private fun getDeviceSealKey(profile: String): SecretKey {
         val alias = "KeyNodeSeal_${Vault.profileToken(profile)}"
         val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        return store.getKey(alias, null) as? SecretKey ?: error("Ключ устройства утрачен; локальная резервная копия требуется для восстановления")
+        val key = store.getKey(alias, null) as? SecretKey
+            ?: error("Ключ устройства утрачен; локальная резервная копия требуется для восстановления")
+        requireHardwareBacked(key)
+        return key
     }
 
     private fun getOrCreateDeviceSealKey(profile: String): SecretKey {
         val alias = "KeyNodeSeal_${Vault.profileToken(profile)}"
         val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
+        (store.getKey(alias, null) as? SecretKey)?.let {
+            requireHardwareBacked(it)
+            return it
+        }
         return generateKeystoreAesKey(alias, requireAuthentication = false)
+    }
+
+    private fun getOrCreateVerifierKey(profile: String): SecretKey {
+        val alias = verifierAlias(profile)
+        val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+        (store.getKey(alias, null) as? SecretKey)?.let {
+            requireHardwareBacked(it)
+            return it
+        }
+
+        fun generate(useStrongBox: Boolean): SecretKey {
+            val builder = KeyGenParameterSpec.Builder(
+                alias,
+                KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
+            ).setDigests(KeyProperties.DIGEST_SHA256)
+            if (useStrongBox && Build.VERSION.SDK_INT >= 28) builder.setIsStrongBoxBacked(true)
+            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, KEYSTORE)
+            generator.init(builder.build())
+            return generator.generateKey().also(::requireHardwareBacked)
+        }
+
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                return generate(useStrongBox = true)
+            } catch (_: Exception) {
+                runCatching { KeyStore.getInstance(KEYSTORE).apply { load(null); deleteEntry(alias) } }
+            }
+        }
+        return generate(useStrongBox = false)
+    }
+
+    private fun getVerifierKey(profile: String): SecretKey {
+        val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+        val key = store.getKey(verifierAlias(profile), null) as? SecretKey
+            ?: error("Защищённый ключ проверки PIN утрачен. Требуется восстановление профиля из локальной резервной копии.")
+        requireHardwareBacked(key)
+        return key
     }
 
     private fun createOrGetBiometricKey(profile: String, replace: Boolean): SecretKey {
         val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         val alias = bioAlias(profile)
         if (replace && store.containsAlias(alias)) store.deleteEntry(alias)
-        if (!replace && store.containsAlias(alias)) return store.getKey(alias, null) as SecretKey
+        if (!replace && store.containsAlias(alias)) {
+            val key = store.getKey(alias, null) as SecretKey
+            requireHardwareBacked(key)
+            return key
+        }
         return generateKeystoreAesKey(alias, requireAuthentication = true)
     }
 
-    /** Prefer StrongBox where present; fall back to the platform Keystore/TEE on devices without it. */
     private fun generateKeystoreAesKey(alias: String, requireAuthentication: Boolean): SecretKey {
         fun generate(useStrongBox: Boolean): SecretKey {
             val builder = KeyGenParameterSpec.Builder(
@@ -371,15 +485,13 @@ object ProfileKeyProtection {
             if (useStrongBox && Build.VERSION.SDK_INT >= 28) builder.setIsStrongBoxBacked(true)
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
             generator.init(builder.build())
-            return generator.generateKey()
+            return generator.generateKey().also(::requireHardwareBacked)
         }
 
         if (Build.VERSION.SDK_INT >= 28) {
             try {
                 return generate(useStrongBox = true)
             } catch (_: Exception) {
-                // StrongBox support/biometric policy varies by device. Remove any partial alias
-                // and retry with the standard Android Keystore (TEE/software-backed as provided).
                 runCatching { KeyStore.getInstance(KEYSTORE).apply { load(null); deleteEntry(alias) } }
             }
         }
@@ -388,7 +500,27 @@ object ProfileKeyProtection {
 
     private fun getBiometricKey(profile: String): SecretKey {
         val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        return store.getKey(bioAlias(profile), null) as? SecretKey ?: error("Биометрический ключ утрачен")
+        val key = store.getKey(bioAlias(profile), null) as? SecretKey ?: error("Биометрический ключ утрачен")
+        requireHardwareBacked(key)
+        return key
+    }
+
+    private fun requireHardwareBacked(key: SecretKey) {
+        val factory = SecretKeyFactory.getInstance(key.algorithm, KEYSTORE)
+        val info = factory.getKeySpec(key, KeyInfo::class.java)
+        val secure = if (Build.VERSION.SDK_INT >= 31) {
+            val securityLevel = runCatching {
+                KeyInfo::class.java.getMethod("getSecurityLevel").invoke(info) as Int
+            }.getOrNull()
+            securityLevel == 1 || securityLevel == 2 || securityLevel == -1
+        } else {
+            runCatching {
+                KeyInfo::class.java.getMethod("isInsideSecureHardware").invoke(info) as Boolean
+            }.getOrDefault(false)
+        }
+        check(secure) {
+            "Android Keystore сообщил о программном уровне защиты ключа. Для KeyNode требуется аппаратный TEE или StrongBox; операция прекращена."
+        }
     }
 
     private val cachedBiometricCiphertext = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()

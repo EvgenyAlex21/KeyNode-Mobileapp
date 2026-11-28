@@ -12,9 +12,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-/** Minimal OOXML .xlsx reader/writer. Uses inline strings, so there is no sharedStrings part. */
 object ExcelWorkbook {
-    // Stable English column names are required for interoperability with password managers.
     val headers = listOf("name", "url", "username", "password", "note", "totp_secret", "entry_type", "folder", "collection")
     private const val MAX_ROWS = 5_000
     private const val MAX_CELL_CHARS = 32_767
@@ -60,9 +58,7 @@ object ExcelWorkbook {
                     ))
                 }
             }
-            // Excel column width is specified in character units. Measure the longest
-            // visible line in each column, add a small margin, and cap very long secrets/URLs
-            // so one cell cannot make the whole worksheet impractically wide.
+
             val columnWidths = headers.indices.map { column ->
                 val longest = worksheetRows.maxOfOrNull { row ->
                     row.getOrNull(column).orEmpty().lineSequence().maxOfOrNull { it.length } ?: 0
@@ -158,7 +154,6 @@ object ExcelWorkbook {
                 EntryType.LOGIN -> {
                     require(site.isNotBlank()) { "Строка $sheetRow: не заполнен URL или пакет приложения" }
                     require(password.isNotBlank()) { "Строка $sheetRow: не заполнен пароль" }
-                    // Usernames are optional in KeyNode and may be empty in browser exports.
                 }
                 EntryType.SECURE_NOTE -> {
                     require(note.isNotBlank()) { "Строка $sheetRow: не заполнено содержимое защищённой заметки" }
@@ -282,9 +277,6 @@ object ExcelWorkbook {
     }
 
     private fun parseXml(bytes: ByteArray): org.w3c.dom.Document {
-        // Android's bundled XML parser does not expose every Apache Xerces feature. Calling
-        // disallow-doctype-decl therefore fails on some devices. Reject DTD/entity declarations
-        // before parsing and use a resolver that never loads external resources instead.
         val xmlText = decodeXmlForSecurityCheck(bytes)
         require(!Regex("(?is)<!\\s*(?:DOCTYPE|ENTITY)\\b").containsMatchIn(xmlText)) {
             "DTD и XML-сущности в XLSX запрещены"

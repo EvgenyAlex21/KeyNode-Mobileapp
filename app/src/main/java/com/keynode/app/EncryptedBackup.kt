@@ -7,7 +7,6 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-/** Portable encrypted backup: KNBX | version | salt(16) | iv(12) | AES-GCM payload. */
 object EncryptedBackup {
     private val magic = byteArrayOf('K'.code.toByte(), 'N'.code.toByte(), 'B'.code.toByte(), 'X'.code.toByte())
     private const val XLSX_VERSION: Byte = 1
@@ -16,10 +15,8 @@ object EncryptedBackup {
     private const val IV_SIZE = 12
     private const val ITERATIONS = 310_000
 
-    /** Legacy encrypted XLSX format, retained for backwards compatibility. */
     fun encryptXlsx(xlsx: ByteArray, passphrase: CharArray): ByteArray = encryptPayload(xlsx, passphrase, XLSX_VERSION)
 
-    /** Complete KeyNode backup, including passkeys, folders, collections and encrypted-file contents. */
     fun encryptVaultArchive(archive: ByteArray, passphrase: CharArray): ByteArray = encryptPayload(archive, passphrase, VAULT_VERSION)
 
     private fun encryptPayload(payload: ByteArray, passphrase: CharArray, version: Byte): ByteArray {

@@ -16,7 +16,6 @@ import android.widget.RemoteViews
 
 private const val AUTOFILL_LOG_TAG = "KeyNodeAutofill"
 
-/** Supplies credentials only through an Android-authenticated Autofill response. */
 class KeyNodeAutofillService : AutofillService() {
     override fun onFillRequest(
         request: FillRequest,
@@ -42,7 +41,6 @@ class KeyNodeAutofillService : AutofillService() {
             val authIntent = Intent(this, AutofillAuthActivity::class.java).apply {
                 action = "${packageName}.AUTOFILL_AUTH"
             }
-            // The Android Autofill framework adds its authentication arguments to this Intent.
             val flags = PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_ONE_SHOT or
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
             val requestCode = System.nanoTime().toInt()
@@ -97,9 +95,6 @@ class KeyNodeAutofillService : AutofillService() {
                 }
             }
 
-            // SaveRequest is not a vault unlock. Never write directly through the legacy Keystore
-            // path here: launch a FLAG_SECURE Activity which requires explicit origin confirmation
-            // and PIN/biometric unwrapping of the profile DEK before touching SQLite.
             val saveIntent = Intent(this, AutofillSaveActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(AutofillSaveActivity.EXTRA_PROFILE, profile)

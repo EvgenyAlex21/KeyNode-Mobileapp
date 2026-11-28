@@ -14,7 +14,6 @@ internal data class AutofillFormFields(
     fun ids(): Array<AutofillId> = listOfNotNull(usernameId, passwordId).distinct().toTypedArray()
 }
 
-/** Best-effort, fail-closed parser: only a single unambiguous password field is accepted. */
 internal object AutofillStructureParser {
     private data class Candidate(
         val id: AutofillId,
@@ -60,7 +59,6 @@ internal object AutofillStructureParser {
 
         val passwordFields = candidates.filter { it.isPassword }.distinctBy { it.id }
         if (passwordFields.isEmpty()) return null
-        // Prefer focused password field; otherwise the last password-like field on the page.
         val password = passwordFields.firstOrNull { it.focused }
             ?: if (passwordFields.size == 1) passwordFields.single()
             else passwordFields.maxByOrNull { it.order }
@@ -75,10 +73,9 @@ internal object AutofillStructureParser {
         val rawDomain = when {
             domains.isEmpty() -> null
             domains.size == 1 -> domains.first()
-            else -> domains.last() // browser pages may expose multiple; prefer the deepest
+            else -> domains.last() 
         }
         val domain = rawDomain?.let { CredentialMatcher.hostOf(it) }
-        // If a web domain was present but could not be normalized, still allow package matching.
         return AutofillFormFields(
             packageName = packageName,
             webDomain = domain,
@@ -89,10 +86,7 @@ internal object AutofillStructureParser {
 
     data class CapturedValues(val username: String, val password: String)
 
-    /** Read only text values attached to the IDs selected by parse(). */
     fun readValues(structure: AssistStructure, fields: AutofillFormFields): CapturedValues? {
-        // Some apps expose a password field without a separately identifiable username field.
-        // A blank username is valid in KeyNode; rejecting it here prevented the save prompt.
         val usernameId = fields.usernameId
         val passwordId = fields.passwordId ?: return null
         var username: String? = null

@@ -10,7 +10,6 @@ import javax.crypto.CipherOutputStream
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Streaming AES-256-GCM attachment container. Format: 12-byte IV || ciphertext || 16-byte tag. */
 internal object AttachmentFileCrypto {
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
@@ -45,7 +44,6 @@ internal object AttachmentFileCrypto {
         } finally { buffer.fill(0) }
     }
 
-    /** Returns bytes only after CipherInputStream has consumed and authenticated the GCM tag. */
     fun decrypt(
         input: InputStream,
         key: SecretKey,

@@ -6,7 +6,6 @@ import java.util.Locale
 import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 
-/** Extracts the password CSV from browser export bundles without writing archive paths to disk. */
 object PasswordCsvArchiveImporter {
     private const val MAX_ENTRIES = 128
     private const val MAX_UNCOMPRESSED_ARCHIVE_BYTES = 100 * 1024 * 1024
@@ -23,10 +22,6 @@ object PasswordCsvArchiveImporter {
         }
     }
 
-    /**
-     * Safari's export-browsing-data ZIP contains Passwords.csv beside unrelated browser data.
-     * Returns null for ordinary XLSX files or ZIPs without a password CSV.
-     */
     fun extractPasswordsCsv(archiveBytes: ByteArray): ByteArray? {
         require(archiveBytes.size >= 4 && archiveBytes[0] == 0x50.toByte() && archiveBytes[1] == 0x4B.toByte()) {
             "Файл не является ZIP-архивом"
@@ -46,7 +41,6 @@ object PasswordCsvArchiveImporter {
                     require(!safeName.startsWith('/') && safeName.split('/').none { it == ".." }) {
                         "В ZIP-архиве обнаружен недопустимый путь"
                     }
-                    // XLSX is also a ZIP. Do not decompress its remaining parts twice.
                     if (safeName.equals("xl/workbook.xml", ignoreCase = true)) return null
 
                     val leafName = safeName.substringAfterLast('/').lowercase(Locale.ROOT)

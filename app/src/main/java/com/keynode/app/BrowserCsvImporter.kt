@@ -7,11 +7,6 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 
-/**
- * Imports common password-manager CSV exports without assuming a fixed column order.
- * Supported header families include Chromium/Chrome/Comet/Edge, Firefox, Safari,
- * Yandex Browser CSV, LastPass, Bitwarden and common KeePass/1Password variants.
- */
 object BrowserCsvImporter {
     data class Result(
         val entries: List<Entry>,
@@ -115,22 +110,14 @@ object BrowserCsvImporter {
     }
 
     private fun roleForHeader(header: String): String? = when (header) {
-        // Item name / title.
         "name", "title", "label", "sitename", "websitename", "название", "названиесайта", "имя" -> "title"
-        // Site / relying-party origin. Firefox exports hostname information in url.
         "url", "site", "website", "loginuri", "uri", "origin", "hostname", "domain", "address", "siteaddress", "urlorpackage", "urlсайта", "urlсайтаилипакет", "адрес", "адрессайта", "ссылка", "сайт", "сайтилиприложение", "сайтилприложение", "сайтилпакет" -> "site"
-        // Login identifiers.
         "username", "loginusername", "login", "user", "userid", "email", "account", "user_name", "логин" -> "username"
-        // Secret.
         "password", "loginpassword", "pass", "passwd", "пароль" -> "password"
-        // Free-form notes / extra data.
         "note", "notes", "extra", "comment", "comments", "description", "заметка" -> "note"
-        // 2FA / OTP.
         "totp", "logintotp", "totpsecret", "otp", "otpauth", "otpauthurl", "otp_auth", "секретtotp", "секрет2fa" -> "totp"
-        // Grouping.
         "folder", "foldername", "group", "grouping", "tags", "папка" -> "folder"
         "collection", "collectionname", "коллекция" -> "collection"
-        // KeyNode-specific type marker.
         "type", "entrytype", "recordtype", "типзаписи" -> "type"
         else -> null
     }
@@ -165,7 +152,6 @@ object BrowserCsvImporter {
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
                     .decode(ByteBuffer.wrap(bytes)).toString()
             } catch (_: CharacterCodingException) {
-                // Some legacy Windows CSV exports use the current ANSI code page.
                 val western = Charset.forName("windows-1252").decode(ByteBuffer.wrap(bytes)).toString()
                 val cyrillic = Charset.forName("windows-1251").decode(ByteBuffer.wrap(bytes)).toString()
                 if (cyrillic.count { it in 'А'..'я' || it == 'Ё' || it == 'ё' } >
@@ -197,7 +183,6 @@ object BrowserCsvImporter {
         return count
     }
 
-    /** RFC 4180-compatible parser: escaped quotes, CRLF and quoted newlines are supported. */
     private fun parseRecords(text: String, delimiter: Char): List<List<String>> {
         val records = mutableListOf<List<String>>()
         val row = mutableListOf<String>()

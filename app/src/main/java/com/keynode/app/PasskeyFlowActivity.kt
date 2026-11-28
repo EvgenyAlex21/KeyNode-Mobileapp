@@ -23,16 +23,12 @@ import java.security.KeyPairGenerator
 import java.security.spec.ECGenParameterSpec
 import java.util.concurrent.Executor
 
-/** Runs the selected Credential Manager operation. A fresh BIOMETRIC_STRONG prompt unlocks
- * the profile DEK via an auth-per-use Keystore Cipher before private keys can be accessed.
- */
 class PasskeyFlowActivity : FragmentActivity() {
     private var activeProfile: String = ""
     private var operationFinished = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Credential operations must not appear in screenshots or task-switcher snapshots.
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         if (android.os.Build.VERSION.SDK_INT < 34) return cancel("Passkeys доступны на Android 14 и новее")
         when (intent.action) {
@@ -145,7 +141,6 @@ class PasskeyFlowActivity : FragmentActivity() {
         }
     }
 
-    /** One-shot biometric DEK unwrap. The returned Vault is closed immediately after the operation. */
     private fun withAuthenticatedVault(title: String, operation: suspend (Vault) -> OperationResult) {
         if (operationFinished) return
         val prefs = getSharedPreferences("keynode_profiles", MODE_PRIVATE)

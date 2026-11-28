@@ -24,9 +24,6 @@ import androidx.credentials.provider.PublicKeyCredentialEntry
 import androidx.credentials.provider.ProviderClearCredentialStateRequest
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Android 14+ Credential Provider endpoint. Native Android app origins are supported;
- * browser/privileged-origin calls are rejected until a vetted browser signing allowlist exists.
- */
 @RequiresApi(34)
 class KeyNodeCredentialProviderService : CredentialProviderService() {
     override fun onBeginCreateCredentialRequest(

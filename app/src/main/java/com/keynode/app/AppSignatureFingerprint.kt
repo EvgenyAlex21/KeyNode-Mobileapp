@@ -5,7 +5,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import java.security.MessageDigest
 
-/** Stable SHA-256 pin for the currently installed target-app signing certificate set. */
 object AppSignatureFingerprint {
     fun forInstalledPackage(context: Context, packageName: String): String {
         require(packageName.isNotBlank())

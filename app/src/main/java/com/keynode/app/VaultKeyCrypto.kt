@@ -7,7 +7,6 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-/** JVM-only primitives for wrapping the random vault data-encryption key (DEK). */
 internal object VaultKeyCrypto {
     private const val KDF = "PBKDF2WithHmacSHA256"
     private const val CIPHER = "AES/GCM/NoPadding"

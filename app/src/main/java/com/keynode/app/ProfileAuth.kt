@@ -7,7 +7,6 @@ import java.util.Base64
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
-/** Authentication metadata contains only per-profile salts and derived hashes. */
 object ProfileAuth {
     const val CURRENT_ITERATIONS = 310_000
     private const val KEY_BITS = 256
@@ -19,15 +18,23 @@ object ProfileAuth {
     }
 
     fun hashSecret(secret: String, saltBase64: String, iterations: Int = CURRENT_ITERATIONS): String {
+        val derived = deriveSecretBytes(secret, saltBase64, iterations)
+        return try {
+            Base64.getEncoder().encodeToString(derived)
+        } finally {
+            derived.fill(0)
+        }
+    }
+
+    fun deriveSecretBytes(secret: String, saltBase64: String, iterations: Int = CURRENT_ITERATIONS): ByteArray {
         require(iterations in 100_000..2_000_000) { "Invalid PBKDF2 iteration count" }
         val salt = Base64.getDecoder().decode(saltBase64)
         require(salt.size >= SALT_BYTES) { "Invalid salt" }
         val secretChars = secret.toCharArray()
         val spec = PBEKeySpec(secretChars, salt, iterations, KEY_BITS)
         return try {
-            val derived = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
                 .generateSecret(spec).encoded
-            Base64.getEncoder().encodeToString(derived)
         } finally {
             spec.clearPassword()
             secretChars.fill('\u0000')

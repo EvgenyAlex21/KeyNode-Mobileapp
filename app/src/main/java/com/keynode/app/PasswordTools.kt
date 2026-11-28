@@ -2,7 +2,6 @@ package com.keynode.app
 
 import java.security.SecureRandom
 
-/** Cryptographically secure local password generator; generated values never leave the process. */
 object PasswordGenerator {
     private val random = SecureRandom()
     private const val LOWER = "abcdefghjkmnpqrstuvwxyz"
@@ -30,7 +29,6 @@ object PasswordGenerator {
         val chars = ArrayList<Char>(length)
         pools.forEach { pool -> chars += pool[random.nextInt(pool.length)] }
         while (chars.size < length) chars += all[random.nextInt(all.length)]
-        // Fisher–Yates using SecureRandom; do not use kotlin.random's default PRNG.
         for (i in chars.lastIndex downTo 1) {
             val j = random.nextInt(i + 1)
             val tmp = chars[i]
@@ -56,7 +54,6 @@ data class PasswordHealthReport(
     val findings: List<PasswordFinding>
 )
 
-/** Offline-only password audit. It never sends passwords or hashes to a remote service. */
 object PasswordAuditor {
     private val commonValues = setOf(
         "password", "password1", "123456", "12345678", "123456789", "qwerty", "qwerty123",

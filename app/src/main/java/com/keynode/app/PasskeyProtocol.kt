@@ -13,9 +13,6 @@ import java.util.Base64
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.KeyFactory
 
-/** Minimal WebAuthn Level 2 ES256 platform-authenticator response builder.
- * Unsupported extensions/algorithms are rejected rather than silently misrepresented.
- */
 internal object PasskeyProtocol {
     private val random = SecureRandom()
     private const val ES256 = -7
@@ -161,7 +158,7 @@ internal object PasskeyProtocol {
             .put("origin", origin)
             .put("crossOrigin", false)
             .toString().toByteArray(Charsets.UTF_8)
-        val authData = authenticatorData(options.rpId, 0x05, signCount) // UP + UV
+        val authData = authenticatorData(options.rpId, 0x05, signCount) 
         val clientHash = MessageDigest.getInstance("SHA-256").digest(clientData)
         val signed = authData + clientHash
         val privateKey = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(passkey.privateKeyPkcs8))
@@ -193,7 +190,7 @@ internal object PasskeyProtocol {
 
     private fun registrationAuthenticatorData(rpId: String, credentialId: ByteArray, publicKey: ECPublicKey): ByteArray {
         val cose = cosePublicKey(publicKey)
-        val base = authenticatorData(rpId, 0x45, 0L) // UP + UV + AT
+        val base = authenticatorData(rpId, 0x45, 0L)
         return base + ByteArray(16) + byteArrayOf((credentialId.size shr 8).toByte(), credentialId.size.toByte()) + credentialId + cose
     }
 
@@ -221,7 +218,6 @@ internal object PasskeyProtocol {
         return ByteArray(32).also { unsigned.copyInto(it, 32 - unsigned.size) }
     }
 
-    /** Small definite-length CBOR writer for the WebAuthn none attestation + COSE EC2 key. */
     private object Cbor {
         fun map(vararg entries: Pair<String, Any>): CborValue {
             val out = ByteArrayOutputStream()

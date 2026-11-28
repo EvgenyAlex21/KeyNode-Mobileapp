@@ -1,3 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="keynode_icon_background">#0A0F1A</color>
+    <!-- Backward-compatible color name used by the earlier KeyNode adaptive launcher icon. -->
+    <color name="keynode_icon_background">#F7F9FC</color>
 </resources>

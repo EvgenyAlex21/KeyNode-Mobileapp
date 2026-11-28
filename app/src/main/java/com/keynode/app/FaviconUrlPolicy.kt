@@ -4,7 +4,6 @@ import java.net.URI
 import java.net.InetAddress
 import java.security.MessageDigest
 
-/** Pure URL rules shared by the icon fetcher and unit tests. */
 internal object FaviconUrlPolicy {
     private val packagePattern = Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")
     private val commonPackageNamespaces = setOf(
@@ -16,7 +15,6 @@ internal object FaviconUrlPolicy {
     fun websiteHost(site: String): String? {
         val value = site.trim()
         if (value.isEmpty() || value.startsWith("package:", ignoreCase = true)) return null
-        // Recognize common reverse-domain app IDs so they are never sent to DNS as website hosts.
         if (!value.contains("://") && packagePattern.matches(value) && value.substringBefore('.').lowercase(java.util.Locale.ROOT) in commonPackageNamespaces) return null
         val candidate = if (value.contains("://")) value else "https://$value"
         return try {
@@ -47,12 +45,20 @@ internal object FaviconUrlPolicy {
         if (bytes.size != 16) return false
         val first = bytes[0].toInt() and 0xff
         val second = bytes[1].toInt() and 0xff
-        // IPv6 unique-local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8).
         if ((first and 0xfe) == 0xfc || (first == 0xfe && (second and 0xc0) == 0x80) || first == 0xff) return false
-        // IPv4-mapped IPv6 addresses must pass the same IPv4 checks.
         val mapped = (0 until 10).all { bytes[it].toInt() == 0 } &&
             bytes[10].toInt() == -1 && bytes[11].toInt() == -1
         if (mapped) return isPublicIpv4(bytes.copyOfRange(12, 16))
+        if (first !in 0x20..0x3f) return false
+        if (first == 0x20 && second == 0x01) {
+            val third = bytes[2].toInt() and 0xff
+            val fourth = bytes[3].toInt() and 0xff
+            if ((third == 0x0d && fourth == 0xb8) || 
+                (third == 0x00 && fourth == 0x00) || 
+                (third == 0x00 && (fourth and 0xf0) == 0x10) || 
+                (third == 0x00 && (fourth and 0xf0) == 0x20)) return false 
+        }
+        if (first == 0x20 && second == 0x02) return false 
         return true
     }
 
@@ -62,15 +68,16 @@ internal object FaviconUrlPolicy {
         val c = bytes[2].toInt() and 0xff
         return when {
             a == 0 || a == 10 || a == 127 || a >= 224 -> false
-            a == 100 && b in 64..127 -> false // shared address space (CGNAT)
+            a == 100 && b in 64..127 -> false 
             a == 169 && b == 254 -> false
             a == 172 && b in 16..31 -> false
             a == 192 && b == 0 && c == 0 -> false
-            a == 192 && b == 0 && c == 2 -> false // documentation
+            a == 192 && b == 0 && c == 2 -> false 
+            a == 192 && b == 88 && c == 99 -> false 
             a == 192 && b == 168 -> false
-            a == 198 && b in 18..19 -> false // benchmarking
-            a == 198 && b == 51 && c == 100 -> false // documentation
-            a == 203 && b == 0 && c == 113 -> false // documentation
+            a == 198 && b in 18..19 -> false 
+            a == 198 && b == 51 && c == 100 -> false 
+            a == 203 && b == 0 && c == 113 -> false 
             else -> true
         }
     }

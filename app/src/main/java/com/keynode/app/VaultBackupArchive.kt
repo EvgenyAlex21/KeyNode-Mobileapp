@@ -21,13 +21,12 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.Locale
 
-/** Plaintext archive format that is always wrapped by EncryptedBackup before it is written to disk. */
 object VaultBackupArchive {
     private class WipingByteArrayOutputStream : ByteArrayOutputStream() {
         fun clearSensitive() { buf.fill(0); reset() }
     }
 
-    private val magic = byteArrayOf(0x4b, 0x4e, 0x56, 0x41, 0x55, 0x4c, 0x54, 0x00) // KNVAULT\0
+    private val magic = byteArrayOf(0x4b, 0x4e, 0x56, 0x41, 0x55, 0x4c, 0x54, 0x00) 
     private const val VERSION = 1
     private const val MAX_ENTRIES = 5_000
     private const val MAX_GROUPS = 500

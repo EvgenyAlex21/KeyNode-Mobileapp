@@ -4,7 +4,6 @@ import java.net.IDN
 import java.net.URI
 import java.util.Locale
 
-/** Strict origin/package matching for Autofill. No substring or parent-domain matching. */
 object CredentialMatcher {
     fun matches(entrySite: String, targetDomain: String?, targetPackage: String?): Boolean {
         val saved = entrySite.trim()

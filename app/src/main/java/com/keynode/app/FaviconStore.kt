@@ -8,23 +8,12 @@ import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.InetAddress
-import java.net.URI
-import javax.net.ssl.HttpsURLConnection
 
-/**
- * Privacy-conscious icon cache.
- * Website icons are fetched only after the user saves a record, over HTTPS, without
- * redirects, with bounded response size and rejection of local/private destinations.
- * Package icons are loaded locally from PackageManager and are never sent over network.
- */
 internal object FaviconStore {
     private const val MAX_DOWNLOAD_BYTES = 512 * 1024
     private const val MAX_IMAGE_DIMENSION = 1024
     private const val CONNECT_TIMEOUT_MS = 3_500
-    private const val READ_TIMEOUT_MS = 3_500
     private val packagePattern = Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")
 
     fun websiteHost(site: String): String? = FaviconUrlPolicy.websiteHost(site)
@@ -41,11 +30,11 @@ internal object FaviconStore {
         val host = websiteHost(site) ?: return@withContext false
         val cache = cacheFile(appContext, site) ?: return@withContext false
         if (cache.isFile && cache.length() > 0L) return@withContext true
-        if (!isPublicHostname(host)) return@withContext false
+        val pinnedAddresses = PinnedHttps.resolvePublicAddresses(host) ?: return@withContext false
 
         val paths = listOf("/favicon.ico", "/favicon.png", "/apple-touch-icon.png")
         for (path in paths) {
-            val bitmap = downloadBitmap(host, path) ?: continue
+            val bitmap = downloadBitmap(host, path, pinnedAddresses) ?: continue
             return@withContext savePngAtomically(bitmap, cache)
         }
         false
@@ -100,42 +89,23 @@ internal object FaviconStore {
         return File(directory, name)
     }
 
-    private fun isPublicHostname(host: String): Boolean {
-        val normalized = host.lowercase(java.util.Locale.ROOT)
-        // DNS is additionally checked below so alternate numeric encodings of private IPs fail closed.
-        if (!FaviconUrlPolicy.isAllowedHostSyntax(normalized)) return false
+    private fun downloadBitmap(host: String, path: String, pinnedAddresses: List<java.net.InetAddress>): Bitmap? {
         return try {
-            val addresses = InetAddress.getAllByName(normalized)
-            addresses.isNotEmpty() && addresses.all(FaviconUrlPolicy::isPublicResolvedAddress)
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun downloadBitmap(host: String, path: String): Bitmap? {
-        val connection = try {
-            URI("https://$host$path").toURL().openConnection() as? HttpsURLConnection ?: return null
-        } catch (_: Exception) {
-            return null
-        }
-        return try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = CONNECT_TIMEOUT_MS
-            connection.readTimeout = READ_TIMEOUT_MS
-            connection.requestMethod = "GET"
-            connection.setRequestProperty("Accept", "image/png,image/jpeg,image/webp,image/x-icon,*/*;q=0.1")
-            connection.setRequestProperty("User-Agent", "KeyNode-IconFetcher/1.0")
-            if (connection.responseCode != HttpsURLConnection.HTTP_OK) return null
-            val contentType = connection.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+            val response = PinnedHttps.get(
+                host = host,
+                path = path,
+                pinnedAddresses = pinnedAddresses,
+                maxBytes = MAX_DOWNLOAD_BYTES,
+                accept = "image/png,image/jpeg,image/webp,image/x-icon,*/*;q=0.1",
+                userAgent = "KeyNode-IconFetcher/1.0",
+                timeoutMillis = CONNECT_TIMEOUT_MS
+            ) ?: return null
+            if (response.code != 200) return null
+            val contentType = response.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
             if (!contentType.startsWith("image/") && contentType != "application/octet-stream") return null
-            val contentLength = connection.contentLengthLong
-            if (contentLength > MAX_DOWNLOAD_BYTES) return null
-            val bytes = connection.inputStream.use { readBounded(it, MAX_DOWNLOAD_BYTES) }
-            decodeImage(bytes)
+            decodeImage(response.body)
         } catch (_: Exception) {
             null
-        } finally {
-            connection.disconnect()
         }
     }
 
@@ -144,7 +114,6 @@ internal object FaviconStore {
         return decodeIco(bytes)
     }
 
-    /** Inspect dimensions before allocation to avoid oversized-image memory exhaustion. */
     private fun decodeBoundedBitmap(bytes: ByteArray, offset: Int, length: Int): Bitmap? {
         if (length <= 0 || offset < 0 || offset + length > bytes.size) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -153,7 +122,6 @@ internal object FaviconStore {
         return BitmapFactory.decodeByteArray(bytes, offset, length)
     }
 
-    /** Handles PNG-backed ICOs and common 24/32-bit Windows ICO DIB entries. */
     private fun decodeIco(bytes: ByteArray): Bitmap? {
         if (bytes.size < 22 || u16(bytes, 0) != 0 || u16(bytes, 2) != 1) return null
         val count = u16(bytes, 4).coerceAtMost(64)
@@ -172,7 +140,6 @@ internal object FaviconStore {
         for ((_, offset, length) in entries) {
             val end = offset + length
             if (end > bytes.size || length < 8) continue
-            // PNG payload embedded in ICO.
             if (bytes[offset] == 0x89.toByte() && bytes[offset + 1] == 0x50.toByte()) {
                 val png = decodeBoundedBitmap(bytes, offset, length)
                 if (png != null) return png
@@ -230,20 +197,6 @@ internal object FaviconStore {
             ((data[offset + 1].toLong() and 0xff) shl 8) or
             ((data[offset + 2].toLong() and 0xff) shl 16) or
             ((data[offset + 3].toLong() and 0xff) shl 24)
-
-    private fun readBounded(input: java.io.InputStream, limit: Int): ByteArray {
-        val output = ByteArrayOutputStream()
-        val buffer = ByteArray(8_192)
-        var total = 0
-        while (true) {
-            val count = input.read(buffer)
-            if (count < 0) break
-            total += count
-            require(total <= limit) { "Icon response exceeds size limit" }
-            output.write(buffer, 0, count)
-        }
-        return output.toByteArray()
-    }
 
     private fun savePngAtomically(bitmap: Bitmap, target: File): Boolean {
         val temporary = File(target.parentFile, "${target.name}.tmp")

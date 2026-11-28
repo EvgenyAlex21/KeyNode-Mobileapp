@@ -39,11 +39,14 @@ class FaviconStoreTest {
     }
 
     @Test fun rejectsResolvedPrivateAndSharedAddressRanges() {
-        listOf("127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "169.254.1.1", "224.0.0.1")
+        listOf("127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "169.254.1.1", "224.0.0.1", "192.88.99.1")
             .forEach { assertEquals(false, FaviconUrlPolicy.isPublicResolvedAddress(InetAddress.getByName(it))) }
         listOf("8.8.8.8", "1.1.1.1")
             .forEach { assertEquals(true, FaviconUrlPolicy.isPublicResolvedAddress(InetAddress.getByName(it))) }
         assertEquals(false, FaviconUrlPolicy.isPublicResolvedAddress(InetAddress.getByName("fc00::1")))
+        assertEquals(false, FaviconUrlPolicy.isPublicResolvedAddress(InetAddress.getByName("2001:db8::1")))
+        assertEquals(false, FaviconUrlPolicy.isPublicResolvedAddress(InetAddress.getByName("2001:20::1")))
+        assertEquals(false, FaviconUrlPolicy.isPublicResolvedAddress(InetAddress.getByName("2002:0808:0808::1")))
         assertEquals(false, FaviconUrlPolicy.isPublicResolvedAddress(InetAddress.getByName("::ffff:192.168.1.1")))
     }
 

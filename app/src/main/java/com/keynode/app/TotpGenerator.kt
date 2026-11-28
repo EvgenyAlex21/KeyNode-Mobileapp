@@ -7,7 +7,6 @@ import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-/** RFC 6238 TOTP (HMAC-SHA1, six digits, 30-second period), evaluated entirely on-device. */
 object TotpGenerator {
     data class Code(val value: String, val secondsRemaining: Int)
 
@@ -37,7 +36,6 @@ object TotpGenerator {
         }
     }
 
-    /** Accepts a Base32 seed or a standard otpauth://totp URI. */
     fun extractSecret(input: String): String {
         val trimmed = input.trim()
         val raw = if (trimmed.startsWith("otpauth://", ignoreCase = true)) {

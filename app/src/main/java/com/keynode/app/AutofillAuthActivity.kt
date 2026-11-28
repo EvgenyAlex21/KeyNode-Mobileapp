@@ -29,7 +29,6 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
 import javax.crypto.Cipher
 
-/** Separate, secure Activity used by Android's Autofill authentication PendingIntent. */
 class AutofillAuthActivity : FragmentActivity() {
     private lateinit var fields: AutofillFormFields
     private lateinit var profile: String
@@ -42,7 +41,6 @@ class AutofillAuthActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Autofill screens may temporarily render usernames, passwords and recovery prompts.
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         val structure = assistStructureFromIntent() ?: return cancel("Не удалось определить поля формы")
@@ -155,7 +153,7 @@ class AutofillAuthActivity : FragmentActivity() {
             isSingleLine = true
         }
         val validationText = TextView(this).apply {
-            text = "Введите PIN длиной 4–8 цифр"
+            text = "Введите PIN-код"
             textSize = 12f
             setTextColor(getColor(android.R.color.holo_red_dark))
             setPadding(0, (4 * resources.displayMetrics.density).toInt(), 0, 0)
@@ -173,7 +171,7 @@ class AutofillAuthActivity : FragmentActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val candidate = s?.toString().orEmpty()
                 val valid = candidate.length in 4..8 && candidate.all(Char::isDigit)
-                validationText.text = if (valid) "✓ PIN допустим" else "Введите PIN длиной 4–8 цифр"
+                validationText.text = if (valid) "✓" else "PIN-код"
                 validationText.setTextColor(getColor(if (valid) android.R.color.holo_green_dark else android.R.color.holo_red_dark))
             }
             override fun afterTextChanged(s: Editable?) = Unit
@@ -190,7 +188,7 @@ class AutofillAuthActivity : FragmentActivity() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val pin = input.text?.toString().orEmpty()
                 if (pin.length !in 4..8 || pin.any { !it.isDigit() }) {
-                    validationText.text = "Введите PIN длиной 4–8 цифр"
+                    validationText.text = "Введите PIN-код"
                     validationText.setTextColor(getColor(android.R.color.holo_red_dark))
                     input.requestFocus()
                     return@setOnClickListener
@@ -199,20 +197,33 @@ class AutofillAuthActivity : FragmentActivity() {
                 checkingPin = true
                 val confirmButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 confirmButton.isEnabled = false
-                val salt = profilePrefs.getString(prefKey("pin_salt"), "").orEmpty()
-                val expectedHash = profilePrefs.getString(prefKey("pin_hash"), "").orEmpty()
-                val iterations = profilePrefs.getString(prefKey("pin_iterations"), "210000")?.toIntOrNull() ?: 210000
                 lifecycleScope.launch {
-                    // PBKDF2 is intentionally off the UI thread to avoid freezing Autofill UI.
-                    val valid = withContext(Dispatchers.Default) {
-                        ProfileAuth.matches(pin, salt, expectedHash, iterations)
+                    val verification = runCatching {
+                        withContext(Dispatchers.IO) {
+                            ProfileKeyProtection.matchesPinCredential(this@AutofillAuthActivity, profile, pin)
+                        }
                     }
                     if (isFinishing || !dialog.isShowing) return@launch
                     checkingPin = false
                     confirmButton.isEnabled = true
-                    if (valid) {
+                    if (verification.isFailure) {
+                        dialog.dismiss()
+                        return@launch cancel("Не удалось проверить PIN через Android Keystore. Откройте KeyNode и проверьте состояние профиля.")
+                    }
+                    if (verification.getOrThrow()) {
                         val dataKey = runCatching {
-                            withContext(Dispatchers.Default) { ProfileKeyProtection.unlockWithPin(this@AutofillAuthActivity, profile, pin) }
+                            withContext(Dispatchers.IO) {
+                                ProfileKeyProtection.unlockWithPin(this@AutofillAuthActivity, profile, pin).also { key ->
+                                    if (ProfileKeyProtection.needsPinVerifierUpgrade(this@AutofillAuthActivity, profile)) {
+                                        try {
+                                            ProfileKeyProtection.upgradePinVerifier(this@AutofillAuthActivity, profile, pin)
+                                        } catch (error: Throwable) {
+                                            key.fill(0)
+                                            throw error
+                                        }
+                                    }
+                                }
+                            }
                         }.getOrElse {
                             dialog.dismiss()
                             return@launch cancel("Не удалось разблокировать ключ. Откройте KeyNode и проверьте профиль.")
@@ -252,7 +263,6 @@ class AutofillAuthActivity : FragmentActivity() {
             val vault = Vault(this, profile, dataKey)
             dataKey.fill(0)
             val allEntries = try { vault.list() } finally { vault.closeAndClear() }
-            // Trust/pin the caller only after the user has also passed PIN/biometric auth.
             profilePrefs.edit().putString(
                 prefKey("autofill_cert_${Vault.profileToken(fields.packageName)}"),
                 sourceFingerprint
@@ -266,7 +276,6 @@ class AutofillAuthActivity : FragmentActivity() {
                 Toast.makeText(this, "Для этого сайта или приложения запись не найдена. После ввода данных Android может предложить сохранить их.", Toast.LENGTH_LONG).show()
             }
             val result = Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response)
-            // Android 12+ expects a non-null result Intent with a non-null extras Bundle.
             result.putExtras(Bundle.EMPTY)
             setResult(Activity.RESULT_OK, result)
             finish()
