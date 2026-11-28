@@ -86,7 +86,6 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         setContent { KeyNodeApp() }
     }
 }
@@ -1330,6 +1329,7 @@ private fun EntryDetail(
     onDeleteAttachment: (AttachmentInfo) -> Unit,
     onBack: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit, onCopy: (String) -> Unit
 ) {
+    val context = LocalContext.current
     var showPassword by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1348,7 +1348,20 @@ private fun EntryDetail(
         if (entry.type == EntryType.SECURE_NOTE) {
             DetailField("Содержимое защищённой заметки", entry.note, onCopy)
         } else {
-            DetailField("Сайт / приложение", entry.site, onCopy)
+            Card(Modifier.fillMaxWidth().padding(vertical = 6.dp), shape = RoundedCornerShape(18.dp)) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Сайт / приложение", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                        Text(entry.site.ifBlank { "—" }, style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.clickable(enabled = !entry.site.startsWith("package:", true) && siteTitleFromAddress(entry.site).isNotBlank()) {
+                                val raw = entry.site.trim()
+                                val url = if (raw.contains("://")) raw else "https://$raw"
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                            })
+                    }
+                    if (entry.site.isNotBlank()) IconButton(onClick = { onCopy(entry.site) }) { Icon(Icons.Default.ContentCopy, "Копировать") }
+                }
+            }
             DetailField("Логин", entry.username, onCopy)
             Card(Modifier.fillMaxWidth().padding(vertical = 6.dp), shape = RoundedCornerShape(18.dp)) {
                 Column(Modifier.padding(16.dp)) {
@@ -1706,7 +1719,12 @@ private fun EntryEditorDialog(old: Entry?, folders: List<VaultGroup>, collection
                     }
                 }
                 if (type == EntryType.LOGIN) {
-                    OutlinedTextField(site, { site = it }, Modifier.fillMaxWidth(), label = { Text("URL сайта или package:com.example.app") }, singleLine = true)
+                    OutlinedTextField(site, { newSite ->
+                        val oldGenerated = siteTitleFromAddress(site)
+                        site = newSite
+                        val generated = siteTitleFromAddress(newSite)
+                        if (generated.isNotBlank() && (title.isBlank() || title == oldGenerated)) title = generated
+                    }, Modifier.fillMaxWidth(), label = { Text("URL сайта или package:com.example.app") }, singleLine = true)
                     OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("Логин") }, singleLine = true)
                     OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, singleLine = true, visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(), trailingIcon = { IconButton(onClick = { visible = !visible }) { Icon(if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Показать пароль") } })
                     OutlinedButton(onClick = { password = PasswordGenerator.generate(length = 20) }, Modifier.fillMaxWidth()) {
@@ -1732,7 +1750,6 @@ private fun EntryEditorDialog(old: Entry?, folders: List<VaultGroup>, collection
                     title.isBlank() -> validation = "Укажите название записи"
                     type == EntryType.SECURE_NOTE && note.isBlank() -> validation = "Введите текст защищённой заметки"
                     type == EntryType.LOGIN && site.isBlank() -> validation = "Укажите URL или пакет приложения"
-                    type == EntryType.LOGIN && username.isBlank() -> validation = "Укажите логин"
                     type == EntryType.LOGIN && password.isBlank() -> validation = "Укажите пароль"
                     else -> {
                         val normalizedTotp = if (type == EntryType.LOGIN) runCatching {
@@ -1741,7 +1758,7 @@ private fun EntryEditorDialog(old: Entry?, folders: List<VaultGroup>, collection
                         val entry = if (type == EntryType.SECURE_NOTE) {
                             Entry(id = old?.id ?: 0L, title = title.trim(), note = note.trim(), type = EntryType.SECURE_NOTE, folderName = folderName, collectionName = collectionName)
                         } else {
-                            Entry(id = old?.id ?: 0L, title = title.trim(), site = site.trim(), username = username, password = password, note = note, totpSecret = normalizedTotp, type = EntryType.LOGIN, folderName = folderName, collectionName = collectionName)
+                            Entry(id = old?.id ?: 0L, title = (title.ifBlank { siteTitleFromAddress(site) }).trim(), site = site.trim(), username = username, password = password, note = note, totpSecret = normalizedTotp, type = EntryType.LOGIN, folderName = folderName, collectionName = collectionName)
                         }
                         onSave(entry)
                     }
@@ -1815,4 +1832,14 @@ private fun showBiometricCryptoPrompt(
         .setNegativeButtonText("Использовать PIN")
         .build()
     prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+}
+
+private fun siteTitleFromAddress(raw: String): String {
+    val value = raw.trim()
+    if (value.isBlank()) return ""
+    if (value.startsWith("package:", true)) return value.substringAfter(':').trim()
+    return runCatching {
+        val normalized = if (value.contains("://")) value else "https://$value"
+        android.net.Uri.parse(normalized).host?.removePrefix("www.")?.takeIf { it.isNotBlank() } ?: ""
+    }.getOrDefault("")
 }

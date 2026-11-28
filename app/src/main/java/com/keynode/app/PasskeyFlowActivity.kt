@@ -32,7 +32,6 @@ class PasskeyFlowActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         if (android.os.Build.VERSION.SDK_INT < 34) return cancel("Passkeys доступны на Android 14 и новее")
         when (intent.action) {
             KeyNodeCredentialProviderService.ACTION_CREATE -> beginCreate()

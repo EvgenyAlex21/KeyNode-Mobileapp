@@ -350,17 +350,10 @@ object ProfileKeyProtection {
         if (Build.VERSION.SDK_INT >= 28) {
             try {
                 return generate(useStrongBox = true)
-            } catch (failure: Exception) {
-                var cause: Throwable? = failure
-                var strongBoxUnavailable = false
-                while (cause != null) {
-                    if (cause.javaClass.name == "android.security.keystore.StrongBoxUnavailableException") {
-                        strongBoxUnavailable = true
-                        break
-                    }
-                    cause = cause.cause
-                }
-                if (!strongBoxUnavailable) throw failure
+            } catch (_: Exception) {
+                // StrongBox support/biometric policy varies by device. Remove any partial alias
+                // and retry with the standard Android Keystore (TEE/software-backed as provided).
+                runCatching { KeyStore.getInstance(KEYSTORE).apply { load(null); deleteEntry(alias) } }
             }
         }
         return generate(useStrongBox = false)
