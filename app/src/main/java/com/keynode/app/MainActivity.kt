@@ -60,10 +60,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.graphics.Bitmap
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
+import javax.crypto.Cipher
 
 class MainActivity : ComponentActivity() {
     internal var userInteractionListener: (() -> Unit)? = null
@@ -80,8 +84,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class AuthScreen { LOGIN, REGISTER, RECOVERY, RESET_PIN }
-private enum class Page { VAULT, SETTINGS, DETAIL }
+private enum class AuthScreen { LOGIN, REGISTER, RECOVERY, RESET_PIN, UPGRADE_KEY }
+private enum class Page { VAULT, SETTINGS, DETAIL, SECURITY }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -131,8 +135,10 @@ fun KeyNodeApp() {
     var error by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf("") }
     var unlocked by remember { mutableStateOf(false) }
+    var authBusy by remember { mutableStateOf(false) }
     var biometricAttempted by remember { mutableStateOf(false) }
     var biometricAvailable by remember { mutableStateOf(false) }
+    var biometricConfigured by remember { mutableStateOf(false) }
     var entries by remember { mutableStateOf(emptyList<Entry>()) }
     var faviconRevision by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf("") }
@@ -156,7 +162,10 @@ fun KeyNodeApp() {
     var lockedUntil by remember { mutableLongStateOf(0L) }
     var clockNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var lastInteractionAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var currentVault by remember { mutableStateOf<VaultRepository?>(null) }
+    var currentVault by remember { mutableStateOf<Vault?>(null) }
+    var pendingUpgradePin by remember { mutableStateOf("") }
+    var pendingRecoveryKey by remember { mutableStateOf<ByteArray?>(null) }
+    var pendingRecoveryNeedsUpgrade by remember { mutableStateOf(false) }
     var showRecoveryInput by remember { mutableStateOf(false) }
 
     fun findExistingProfile(name: String): String? {
@@ -176,9 +185,15 @@ fun KeyNodeApp() {
     fun setLong(p: String, key: String, value: Long) {
         prefs.edit().putLong(profileKey(p, key), value).apply()
     }
-    fun openVault(p: String) {
-        val v = Vault(context, p)
-        entries = v.list()
+    fun openVault(p: String, dataKey: ByteArray) {
+        currentVault?.closeAndClear()
+        val v = try { Vault(context, p, dataKey) } finally { dataKey.fill(0) }
+        try {
+            entries = v.list()
+        } catch (t: Throwable) {
+            v.closeAndClear()
+            throw t
+        }
         currentVault = v
         profile = p
         account = p
@@ -196,6 +211,11 @@ fun KeyNodeApp() {
         prefs.edit().putString("last_profile", p).apply()
     }
     fun lockVault() {
+        currentVault?.closeAndClear()
+        currentVault = null
+        entries = emptyList()
+        pendingRecoveryKey?.fill(0)
+        pendingRecoveryKey = null
         unlocked = false
         authScreen = AuthScreen.LOGIN
         page = Page.VAULT
@@ -212,7 +232,7 @@ fun KeyNodeApp() {
                 val bytes = ByteArrayOutputStream().also { ExcelWorkbook.write(entries, it) }.toByteArray()
                 context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
                     ?: kotlin.error("Не удалось открыть файл для записи")
-                notice = "Excel-файл сохранён. Он содержит пароли в открытом виде. Храните его безопасно."
+                notice = "Excel-файл сохранён. Он содержит пароли и секреты 2FA в открытом виде. Храните его безопасно."
             }.onFailure { notice = it.message ?: "Ошибка экспорта" }
         }
     }
@@ -253,18 +273,33 @@ fun KeyNodeApp() {
     LaunchedEffect(profile, authScreen) {
         if (profile.isNotBlank() && authScreen == AuthScreen.LOGIN) {
             lockedUntil = readLong(profile, "locked_until")
-            biometricEnabled = prefs.getBoolean(profileKey(profile, "biometric"), true)
+            biometricEnabled = prefs.getBoolean(profileKey(profile, "biometric"), ProfileKeyProtection.hasBiometricWrap(context, profile))
+            biometricEnabled = biometricEnabled && ProfileKeyProtection.hasBiometricWrap(context, profile)
+            biometricConfigured = ProfileKeyProtection.hasBiometricWrap(context, profile)
             autoLockMinutes = prefs.getInt(profileKey(profile, "auto_lock"), 5)
             val manager = BiometricManager.from(context)
-            biometricAvailable = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) == BiometricManager.BIOMETRIC_SUCCESS
+            biometricAvailable = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
         }
     }
-    LaunchedEffect(authScreen, profile, biometricEnabled, biometricAvailable, biometricAttempted, unlocked, clockNow, lockedUntil) {
-        if (authScreen == AuthScreen.LOGIN && !unlocked && profile.isNotBlank() && biometricEnabled && biometricAvailable && !biometricAttempted && clockNow >= lockedUntil) {
+    LaunchedEffect(authScreen, profile, biometricEnabled, biometricConfigured, biometricAvailable, biometricAttempted, unlocked, clockNow, lockedUntil) {
+        if (authScreen == AuthScreen.LOGIN && !unlocked && profile.isNotBlank() && biometricEnabled && biometricConfigured && biometricAvailable && !biometricAttempted && clockNow >= lockedUntil) {
             biometricAttempted = true
-            showBiometricPrompt(activity,
-                onSuccess = { runCatching { openVault(profile) }.onFailure { error = it.message ?: "Не удалось открыть хранилище" } },
-                onFallback = { /* PIN remains available on the login screen. */ }
+            val cipher = runCatching { ProfileKeyProtection.prepareBiometricDecrypt(context, profile) }.getOrElse {
+                ProfileKeyProtection.clearInvalidBiometric(context, profile)
+                biometricConfigured = false
+                biometricEnabled = false
+                prefs.edit().putBoolean(profileKey(profile, "biometric"), false).apply()
+                error = "Биометрический ключ сброшен или биометрия изменилась. Войдите по PIN и настройте её заново."
+                null
+            }
+            if (cipher != null) showBiometricCryptoPrompt(activity, cipher, "Вход в KeyNode", "Подтвердите доступ к ключу хранилища",
+                onSuccess = { authenticatedCipher ->
+                    runCatching {
+                        val key = ProfileKeyProtection.finishBiometricDecrypt(profile, authenticatedCipher)
+                        openVault(profile, key)
+                    }.onFailure { error = it.message ?: "Не удалось открыть хранилище" }
+                },
+                onFallback = { ProfileKeyProtection.cancelPendingBiometric(profile) }
             )
         }
     }
@@ -322,30 +357,46 @@ fun KeyNodeApp() {
 
     fun registerProfile() {
         val normalized = ProfileAuth.normalizeProfile(account)
+        if (authBusy) return
         if (normalized.length < 3) { error = "Логин должен содержать не менее 3 символов"; return }
         if (findExistingProfile(account) != null) { error = "Профиль с таким логином уже существует"; return }
         if (pin.length !in 4..8 || pin.any { !it.isDigit() }) { error = "PIN должен содержать 4–8 цифр"; return }
         if (pin != repeatPin) { error = "PIN-коды не совпадают"; return }
         if (recoveryCode.trim().length < 8) { error = "Секретный код должен содержать не менее 8 символов"; return }
-        val pinSalt = ProfileAuth.newSalt()
-        val recoverySalt = ProfileAuth.newSalt()
-        setProfilePref(normalized, "pin_salt", pinSalt)
-        setProfilePref(normalized, "pin_hash", ProfileAuth.hashSecret(pin, pinSalt))
-        setProfilePref(normalized, "pin_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
-        setProfilePref(normalized, "recovery_salt", recoverySalt)
-        setProfilePref(normalized, "recovery_hash", ProfileAuth.hashSecret(recoveryCode, recoverySalt))
-        setProfilePref(normalized, "recovery_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
-        setProfilePref(normalized, "display_name", account.trim())
-        val updated = profiles + normalized
-        prefs.edit().putStringSet("profiles", updated).apply()
-        profiles = updated
-        profile = normalized
-        runCatching { openVault(normalized) }.onFailure { error = it.message ?: "Не удалось создать хранилище" }
+        val enteredPin = pin
+        val enteredRecovery = recoveryCode
+        val displayName = account.trim()
+        authBusy = true
+        coroutineScope.launch {
+            var dataKey: ByteArray? = null
+            try {
+                dataKey = withContext(Dispatchers.IO) {
+                    ProfileKeyProtection.createProfileKey(context, normalized, enteredPin, enteredRecovery)
+                }
+                setProfilePref(normalized, "display_name", displayName)
+                val updated = profiles + normalized
+                check(prefs.edit().putStringSet("profiles", updated).commit()) { "Не удалось сохранить профиль" }
+                profiles = updated
+                profile = normalized
+                biometricEnabled = false
+                biometricConfigured = false
+                val keyForVault = dataKey ?: error("Не удалось создать ключ хранилища")
+                openVault(normalized, keyForVault)
+                dataKey = null
+            } catch (t: Throwable) {
+                error = t.message ?: "Не удалось создать защищённое хранилище"
+            } finally {
+                dataKey?.fill(0)
+                authBusy = false
+            }
+        }
     }
 
     fun loginWithPin() {
+        if (authBusy) return
         val normalized = findExistingProfile(account)
         if (normalized == null) { error = "Профиль не найден"; return }
+        if (pin.length !in 4..8 || pin.any { !it.isDigit() }) { error = "PIN должен содержать 4–8 цифр"; return }
         profile = normalized
         val until = readLong(normalized, "locked_until")
         lockedUntil = until
@@ -355,67 +406,171 @@ fun KeyNodeApp() {
             setLong(normalized, "failed_attempts", 0L)
             lockedUntil = 0L
         }
+        val enteredPin = pin
         val pinIterations = readProfilePref(normalized, "pin_iterations", "210000").toIntOrNull() ?: 210000
-        val valid = ProfileAuth.matches(
-            pin,
-            readProfilePref(normalized, "pin_salt"),
-            readProfilePref(normalized, "pin_hash"),
-            pinIterations
-        )
-        if (valid) {
-            if (pinIterations != ProfileAuth.CURRENT_ITERATIONS) {
-                val upgradedSalt = ProfileAuth.newSalt()
-                setProfilePref(normalized, "pin_salt", upgradedSalt)
-                setProfilePref(normalized, "pin_hash", ProfileAuth.hashSecret(pin, upgradedSalt))
-                setProfilePref(normalized, "pin_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
-            }
-            setLong(normalized, "failed_attempts", 0)
-            setLong(normalized, "locked_until", 0)
-            runCatching { openVault(normalized) }.onFailure { error = it.message ?: "Не удалось открыть хранилище" }
-        } else {
-            val failures = (readLong(normalized, "failed_attempts").toInt() + 1)
-            setLong(normalized, "failed_attempts", failures.toLong())
-            if (failures >= 3) {
-                val expiry = System.currentTimeMillis() + 60 * 60 * 1000L
-                setLong(normalized, "locked_until", expiry)
-                lockedUntil = expiry
-                showRecoveryInput = true
-                error = "Три неверные попытки. Хранилище заблокировано на 1 час. Используйте секретный код."
-            } else error = "Неверный PIN. Осталось попыток: ${3 - failures}"
+        val pinSalt = readProfilePref(normalized, "pin_salt")
+        val pinHash = readProfilePref(normalized, "pin_hash")
+        authBusy = true
+        coroutineScope.launch {
+            try {
+                val valid = withContext(Dispatchers.Default) {
+                    ProfileAuth.matches(enteredPin, pinSalt, pinHash, pinIterations)
+                }
+                if (!valid) {
+                    val failures = readLong(normalized, "failed_attempts").toInt() + 1
+                    setLong(normalized, "failed_attempts", failures.toLong())
+                    if (failures >= 3) {
+                        val expiry = System.currentTimeMillis() + 60 * 60 * 1000L
+                        setLong(normalized, "locked_until", expiry)
+                        lockedUntil = expiry
+                        showRecoveryInput = true
+                        error = "Три неверные попытки. Хранилище заблокировано на 1 час. Используйте секретный код."
+                    } else error = "Неверный PIN. Осталось попыток: ${3 - failures}"
+                    return@launch
+                }
+                if (!ProfileKeyProtection.hasPinWrap(context, normalized)) {
+                    pendingUpgradePin = enteredPin
+                    authScreen = AuthScreen.UPGRADE_KEY
+                    error = "Для обновления шифрования подтвердите секретный код восстановления один раз. Старые записи будут перешифрованы новым случайным ключом."
+                    return@launch
+                }
+                if (pinIterations != ProfileAuth.CURRENT_ITERATIONS) {
+                    val upgraded = withContext(Dispatchers.Default) {
+                        val salt = ProfileAuth.newSalt()
+                        Triple(salt, ProfileAuth.hashSecret(enteredPin, salt), ProfileAuth.CURRENT_ITERATIONS)
+                    }
+                    setProfilePref(normalized, "pin_salt", upgraded.first)
+                    setProfilePref(normalized, "pin_hash", upgraded.second)
+                    setProfilePref(normalized, "pin_iterations", upgraded.third.toString())
+                }
+                val dataKey = withContext(Dispatchers.IO) {
+                    ProfileKeyProtection.unlockWithPin(context, normalized, enteredPin)
+                }
+                setLong(normalized, "failed_attempts", 0)
+                setLong(normalized, "locked_until", 0)
+                openVault(normalized, dataKey)
+            } catch (t: Throwable) {
+                error = t.message ?: "Не удалось открыть хранилище"
+            } finally { authBusy = false }
         }
     }
 
     fun verifyRecovery() {
+        if (authBusy) return
         val normalized = findExistingProfile(account)
         if (normalized == null) { error = "Профиль не найден"; return }
+        val enteredRecovery = recoveryCode
         val recoveryIterations = readProfilePref(normalized, "recovery_iterations", "210000").toIntOrNull() ?: 210000
-        val valid = ProfileAuth.matches(
-            recoveryCode,
-            readProfilePref(normalized, "recovery_salt"),
-            readProfilePref(normalized, "recovery_hash"),
-            recoveryIterations
-        )
-        if (valid) {
-            profile = normalized
-            authScreen = AuthScreen.RESET_PIN
-            error = "Секретный код принят. Задайте новый PIN-код."
-            recoveryNewPin = ""
-            recoveryRepeatPin = ""
-        } else error = "Секретный код неверен"
+        val recoverySalt = readProfilePref(normalized, "recovery_salt")
+        val recoveryHash = readProfilePref(normalized, "recovery_hash")
+        authBusy = true
+        coroutineScope.launch {
+            try {
+                val valid = withContext(Dispatchers.Default) {
+                    ProfileAuth.matches(enteredRecovery, recoverySalt, recoveryHash, recoveryIterations)
+                }
+                if (!valid) {
+                    error = "Секретный код неверен"
+                    return@launch
+                }
+                profile = normalized
+                pendingRecoveryKey?.fill(0)
+                pendingRecoveryKey = null
+                pendingRecoveryNeedsUpgrade = !ProfileKeyProtection.hasPinWrap(context, normalized)
+                if (!pendingRecoveryNeedsUpgrade) {
+                    pendingRecoveryKey = withContext(Dispatchers.IO) {
+                        ProfileKeyProtection.unlockWithRecovery(context, normalized, enteredRecovery)
+                    }
+                }
+                authScreen = AuthScreen.RESET_PIN
+                error = "Секретный код принят. Задайте новый PIN-код."
+                recoveryNewPin = ""
+                recoveryRepeatPin = ""
+            } catch (t: Throwable) {
+                error = t.message ?: "Не удалось открыть ключ восстановления"
+            } finally { authBusy = false }
+        }
     }
 
     fun resetPin() {
+        if (authBusy) return
         if (recoveryNewPin.length !in 4..8 || recoveryNewPin.any { !it.isDigit() }) { error = "Новый PIN должен содержать 4–8 цифр"; return }
         if (recoveryNewPin != recoveryRepeatPin) { error = "Новые PIN-коды не совпадают"; return }
-        val salt = ProfileAuth.newSalt()
-        setProfilePref(profile, "pin_salt", salt)
-        setProfilePref(profile, "pin_hash", ProfileAuth.hashSecret(recoveryNewPin, salt))
-        setProfilePref(profile, "pin_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
-        setLong(profile, "failed_attempts", 0)
-        setLong(profile, "locked_until", 0)
-        lockedUntil = 0L
-        pin = ""
-        runCatching { openVault(profile) }.onFailure { error = it.message ?: "Не удалось открыть хранилище" }
+        val enteredNewPin = recoveryNewPin
+        val enteredRecovery = recoveryCode
+        val needsUpgrade = pendingRecoveryNeedsUpgrade
+        val recoveredKey = pendingRecoveryKey
+        authBusy = true
+        coroutineScope.launch {
+            var dataKey: ByteArray? = null
+            try {
+                val keyForVault = if (needsUpgrade) {
+                    withContext(Dispatchers.IO) {
+                        ProfileKeyProtection.migrateLegacyVault(context, profile, enteredNewPin, enteredRecovery)
+                    }
+                } else recoveredKey ?: error("Ключ восстановления не открыт")
+                dataKey = keyForVault
+                if (!needsUpgrade) {
+                    withContext(Dispatchers.IO) {
+                        ProfileKeyProtection.updatePinCredential(context, profile, keyForVault, enteredNewPin)
+                    }
+                }
+                setLong(profile, "failed_attempts", 0)
+                setLong(profile, "locked_until", 0)
+                lockedUntil = 0L
+                pin = ""
+                pendingRecoveryKey = null
+                pendingRecoveryNeedsUpgrade = false
+                recoveryCode = ""
+                openVault(profile, keyForVault)
+                dataKey = null // openVault zeroes the caller's array after copying it.
+            } catch (t: Throwable) {
+                error = t.message ?: "Не удалось открыть хранилище"
+                if (!needsUpgrade) {
+                    pendingRecoveryKey?.fill(0)
+                    pendingRecoveryKey = null
+                    authScreen = AuthScreen.RECOVERY
+                }
+            } finally {
+                dataKey?.fill(0)
+                authBusy = false
+            }
+        }
+    }
+
+    fun completeKeyUpgrade() {
+        if (authBusy) return
+        val normalized = profile
+        val enteredRecovery = recoveryCode
+        val enteredPin = pendingUpgradePin
+        val iterations = readProfilePref(normalized, "recovery_iterations", "210000").toIntOrNull() ?: 210000
+        val salt = readProfilePref(normalized, "recovery_salt")
+        val hash = readProfilePref(normalized, "recovery_hash")
+        authBusy = true
+        coroutineScope.launch {
+            var dataKey: ByteArray? = null
+            try {
+                val valid = withContext(Dispatchers.Default) { ProfileAuth.matches(enteredRecovery, salt, hash, iterations) }
+                if (!valid) {
+                    error = "Секретный код неверен"
+                    return@launch
+                }
+                val keyForVault = withContext(Dispatchers.IO) {
+                    ProfileKeyProtection.migrateLegacyVault(context, normalized, enteredPin, enteredRecovery)
+                }
+                dataKey = keyForVault
+                pendingUpgradePin = ""
+                recoveryCode = ""
+                authScreen = AuthScreen.LOGIN
+                openVault(normalized, keyForVault)
+                dataKey = null
+            } catch (t: Throwable) {
+                error = t.message ?: "Не удалось обновить шифрование хранилища"
+            } finally {
+                dataKey?.fill(0)
+                authBusy = false
+            }
+        }
     }
 
     val palette = if (darkTheme) darkColorScheme(
@@ -441,13 +596,29 @@ fun KeyNodeApp() {
                     repeatVisible = repeatVisible, onRepeatVisible = { repeatVisible = !repeatVisible },
                     recoveryVisible = recoveryVisible, onRecoveryVisible = { recoveryVisible = !recoveryVisible },
                     error = error, lockedUntil = lockedUntil, clockNow = clockNow,
-                    hasProfiles = profiles.isNotEmpty(), biometricAvailable = biometricAvailable,
+                    hasProfiles = profiles.isNotEmpty(), biometricAvailable = biometricAvailable && biometricConfigured,
+                    busy = authBusy,
                     onRegister = ::registerProfile, onLogin = ::loginWithPin,
-                    onVerifyRecovery = ::verifyRecovery, onResetPin = ::resetPin,
+                    onVerifyRecovery = ::verifyRecovery, onResetPin = ::resetPin, onCompleteKeyUpgrade = ::completeKeyUpgrade,
                     onBiometric = {
-                        if (profile.isNotBlank() && biometricAvailable) showBiometricPrompt(activity,
-                            onSuccess = { runCatching { openVault(profile) }.onFailure { error = it.message ?: "Ошибка входа" } },
-                            onFallback = { biometricAttempted = true })
+                        if (profile.isNotBlank() && biometricAvailable && biometricConfigured) {
+                            val cipher = runCatching { ProfileKeyProtection.prepareBiometricDecrypt(context, profile) }.getOrNull()
+                            if (cipher == null) {
+                                ProfileKeyProtection.clearInvalidBiometric(context, profile)
+                                biometricConfigured = false
+                                biometricEnabled = false
+                                prefs.edit().putBoolean(profileKey(profile, "biometric"), false).apply()
+                                error = "Биометрический ключ недоступен. Войдите по PIN и подключите отпечаток снова."
+                            } else showBiometricCryptoPrompt(activity, cipher, "Вход в KeyNode", "Подтвердите доступ к ключу хранилища",
+                                onSuccess = { authenticatedCipher ->
+                                    runCatching {
+                                        val key = ProfileKeyProtection.finishBiometricDecrypt(profile, authenticatedCipher)
+                                        openVault(profile, key)
+                                    }.onFailure { error = it.message ?: "Ошибка входа" }
+                                },
+                                onFallback = { ProfileKeyProtection.cancelPendingBiometric(profile); biometricAttempted = true }
+                            )
+                        }
                     },
                     onShowRegister = { authScreen = AuthScreen.REGISTER; error = "" },
                     onShowLogin = { authScreen = AuthScreen.LOGIN; biometricAttempted = false; error = "" },
@@ -462,10 +633,38 @@ fun KeyNodeApp() {
                     biometric = biometricEnabled,
                     biometricAvailable = biometricAvailable,
                     onBiometric = { enabled ->
-                        if (!enabled || biometricAvailable) {
-                            biometricEnabled = enabled
-                            prefs.edit().putBoolean(profileKey(profile, "biometric"), enabled).apply()
-                        } else notice = "На устройстве не настроена биометрия класса BIOMETRIC_WEAK."
+                        if (!enabled) {
+                            ProfileKeyProtection.removeBiometric(context, profile)
+                            biometricEnabled = false
+                            biometricConfigured = false
+                            prefs.edit().putBoolean(profileKey(profile, "biometric"), false).apply()
+                            notice = "Биометрическое разблокирование отключено. PIN по-прежнему защищает хранилище."
+                        } else if (!biometricAvailable) {
+                            notice = "Настройте на устройстве биометрию класса BIOMETRIC_STRONG."
+                        } else {
+                            val dataKey = runCatching { currentVault?.copyDataKeyForRewrap() }.getOrNull()
+                            if (dataKey == null) {
+                                notice = "Сначала разблокируйте хранилище по PIN."
+                            } else {
+                                runCatching { ProfileKeyProtection.prepareBiometricEncrypt(context, profile) }
+                                    .onSuccess { cipher ->
+                                        showBiometricCryptoPrompt(activity, cipher, "Подключить биометрию", "Подтвердите биометрию, чтобы разрешить расшифровку ключа хранилища",
+                                            onSuccess = { authenticatedCipher ->
+                                                runCatching {
+                                                    ProfileKeyProtection.finishBiometricEncrypt(context, profile, authenticatedCipher, dataKey)
+                                                    biometricEnabled = true
+                                                    biometricConfigured = true
+                                                    prefs.edit().putBoolean(profileKey(profile, "biometric"), true).apply()
+                                                    notice = "Биометрическая защита ключа настроена. Для каждой разблокировки требуется сильная биометрия."
+                                                }.onFailure { notice = it.message ?: "Не удалось сохранить биометрическую привязку" }
+                                                dataKey.fill(0)
+                                            },
+                                            onFallback = { dataKey.fill(0); ProfileKeyProtection.cancelPendingBiometric(profile); notice = "Настройка биометрии отменена." }
+                                        )
+                                    }
+                                    .onFailure { dataKey.fill(0); notice = it.message ?: "Не удалось создать биометрический ключ" }
+                            }
+                        }
                     },
                     onExport = { showExportDialog = true },
                     onImport = { importLauncher.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream", "*/*")) },
@@ -477,6 +676,10 @@ fun KeyNodeApp() {
                     onLock = ::lockVault,
                     onChangePin = { credentialChange = "pin"; currentCredential = ""; newCredential = ""; repeatCredential = "" },
                     onChangeRecovery = { credentialChange = "recovery"; currentCredential = ""; newCredential = ""; repeatCredential = "" }
+                )
+                page == Page.SECURITY -> SecurityCheckContent(
+                    entries = entries,
+                    onBack = { page = Page.VAULT }
                 )
                 page == Page.DETAIL && selected != null -> EntryDetail(
                     entry = selected!!,
@@ -504,7 +707,8 @@ fun KeyNodeApp() {
                     onSettings = { page = Page.SETTINGS },
                     onLock = ::lockVault,
                     onAdd = { editing = null; showEntryDialog = true },
-                    onOpen = { selected = it; page = Page.DETAIL }
+                    onOpen = { selected = it; page = Page.DETAIL },
+                    onSecurityCheck = { page = Page.SECURITY }
                 )
             }
 
@@ -517,11 +721,13 @@ fun KeyNodeApp() {
                             showEntryDialog = false
                             editing = null
                             // Fetch a website favicon only after an explicit save action.
-                            coroutineScope.launch {
-                                val fetched = runCatching {
-                                    FaviconStore.fetchAfterSave(context, entry.site)
-                                }.getOrDefault(false)
-                                if (fetched) faviconRevision++
+                            if (entry.type == EntryType.LOGIN && entry.site.isNotBlank()) {
+                                coroutineScope.launch {
+                                    val fetched = runCatching {
+                                        FaviconStore.fetchAfterSave(context, entry.site)
+                                    }.getOrDefault(false)
+                                    if (fetched) faviconRevision++
+                                }
                             }
                         }.onFailure { notice = it.message ?: "Не удалось сохранить запись" }
                     },
@@ -559,43 +765,73 @@ fun KeyNodeApp() {
             }
             if (credentialChange.isNotBlank()) {
                 AlertDialog(
-                    onDismissRequest = { credentialChange = "" },
+                    onDismissRequest = { if (!authBusy) credentialChange = "" },
                     title = { Text(if (credentialChange == "pin") "Сменить PIN" else "Сменить секретный код") },
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                            OutlinedTextField(currentCredential, { currentCredential = it }, Modifier.fillMaxWidth(), label = { Text("Текущий PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
-                            OutlinedTextField(newCredential, { newCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it }, Modifier.fillMaxWidth(), label = { Text(if (credentialChange == "pin") "Новый PIN · 4–8 цифр" else "Новый секретный код · от 8 символов") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
-                            OutlinedTextField(repeatCredential, { repeatCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it }, Modifier.fillMaxWidth(), label = { Text("Повторите новое значение") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
+                            OutlinedTextField(currentCredential, { currentCredential = it }, Modifier.fillMaxWidth(), label = { Text("Текущий PIN профиля") }, singleLine = true, enabled = !authBusy, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                            OutlinedTextField(newCredential, { newCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it }, Modifier.fillMaxWidth(), label = { Text(if (credentialChange == "pin") "Новый PIN · 4–8 цифр" else "Новый секретный код · от 8 символов") }, singleLine = true, enabled = !authBusy, visualTransformation = PasswordVisualTransformation())
+                            OutlinedTextField(repeatCredential, { repeatCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it }, Modifier.fillMaxWidth(), label = { Text("Повторите новое значение") }, singleLine = true, enabled = !authBusy, visualTransformation = PasswordVisualTransformation())
+                            if (authBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
                     },
                     confirmButton = {
-                        TextButton(onClick = {
-                            val currentIterations = readProfilePref(profile, "pin_iterations", "210000").toIntOrNull() ?: 210000
-                            val currentValid = ProfileAuth.matches(currentCredential, readProfilePref(profile, "pin_salt"), readProfilePref(profile, "pin_hash"), currentIterations)
+                        TextButton(enabled = !authBusy, onClick = {
+                            val requestedType = credentialChange
+                            val enteredCurrent = currentCredential
+                            val enteredNew = newCredential
+                            val enteredRepeat = repeatCredential
                             when {
-                                !currentValid -> notice = "Текущий PIN неверен"
-                                newCredential != repeatCredential -> notice = "Новые значения не совпадают"
-                                credentialChange == "pin" && (newCredential.length !in 4..8 || newCredential.any { !it.isDigit() }) -> notice = "PIN должен содержать 4–8 цифр"
-                                credentialChange == "recovery" && newCredential.length < 8 -> notice = "Секретный код должен содержать не менее 8 символов"
+                                enteredNew != enteredRepeat -> notice = "Новые значения не совпадают"
+                                requestedType == "pin" && (enteredNew.length !in 4..8 || enteredNew.any { !it.isDigit() }) -> notice = "PIN должен содержать 4–8 цифр"
+                                requestedType == "recovery" && enteredNew.length < 8 -> notice = "Секретный код должен содержать не менее 8 символов"
                                 else -> {
-                                    val salt = ProfileAuth.newSalt()
-                                    if (credentialChange == "pin") {
-                                        setProfilePref(profile, "pin_salt", salt)
-                                        setProfilePref(profile, "pin_hash", ProfileAuth.hashSecret(newCredential, salt))
-                                        setProfilePref(profile, "pin_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
-                                        notice = "PIN-код изменён"
+                                    val salt = readProfilePref(profile, "pin_salt")
+                                    val hash = readProfilePref(profile, "pin_hash")
+                                    val iterations = readProfilePref(profile, "pin_iterations", "210000").toIntOrNull() ?: 210000
+                                    val dataKey = runCatching { currentVault?.copyDataKeyForRewrap() }.getOrNull()
+                                    if (dataKey == null) {
+                                        notice = "Хранилище закрыто. Снова войдите в профиль."
                                     } else {
-                                        setProfilePref(profile, "recovery_salt", salt)
-                                        setProfilePref(profile, "recovery_hash", ProfileAuth.hashSecret(newCredential, salt))
-                                        setProfilePref(profile, "recovery_iterations", ProfileAuth.CURRENT_ITERATIONS.toString())
-                                        notice = "Секретный код восстановления изменён"
+                                        authBusy = true
+                                        coroutineScope.launch {
+                                            try {
+                                                val currentValid = withContext(Dispatchers.Default) {
+                                                    ProfileAuth.matches(enteredCurrent, salt, hash, iterations)
+                                                }
+                                                if (!currentValid) {
+                                                    notice = "Текущий PIN неверен"
+                                                    return@launch
+                                                }
+                                                withContext(Dispatchers.IO) {
+                                                    if (requestedType == "pin") {
+                                                        ProfileKeyProtection.updatePinCredential(context, profile, dataKey, enteredNew)
+                                                    } else {
+                                                        ProfileKeyProtection.updateRecoveryCredential(context, profile, dataKey, enteredNew)
+                                                    }
+                                                }
+                                                notice = if (requestedType == "pin") {
+                                                    "PIN-код изменён. Новый PIN связан с ключом хранилища."
+                                                } else {
+                                                    "Секретный код изменён. Ключ восстановления обновлён."
+                                                }
+                                                credentialChange = ""
+                                                currentCredential = ""
+                                                newCredential = ""
+                                                repeatCredential = ""
+                                            } catch (t: Throwable) {
+                                                notice = t.message ?: "Не удалось обновить данные доступа"
+                                            } finally {
+                                                dataKey.fill(0)
+                                                authBusy = false
+                                            }
+                                        }
                                     }
-                                    credentialChange = ""
                                 }
                             }
-                        }) { Text("Сохранить") }
+                        }) { Text(if (authBusy) "Обработка…" else "Сохранить") }
                     },
-                    dismissButton = { TextButton(onClick = { credentialChange = "" }) { Text("Отмена") } }
+                    dismissButton = { TextButton(enabled = !authBusy, onClick = { credentialChange = "" }) { Text("Отмена") } }
                 )
             }
             if (showImportPasswordDialog) {
@@ -643,8 +879,8 @@ private fun AuthContent(
     repeatNewPin: String, onRepeatNewPin: (String) -> Unit,
     pinVisible: Boolean, onPinVisible: () -> Unit, repeatVisible: Boolean, onRepeatVisible: () -> Unit,
     recoveryVisible: Boolean, onRecoveryVisible: () -> Unit,
-    error: String, lockedUntil: Long, clockNow: Long, hasProfiles: Boolean, biometricAvailable: Boolean,
-    onRegister: () -> Unit, onLogin: () -> Unit, onVerifyRecovery: () -> Unit, onResetPin: () -> Unit,
+    error: String, lockedUntil: Long, clockNow: Long, hasProfiles: Boolean, biometricAvailable: Boolean, busy: Boolean,
+    onRegister: () -> Unit, onLogin: () -> Unit, onVerifyRecovery: () -> Unit, onResetPin: () -> Unit, onCompleteKeyUpgrade: () -> Unit,
     onBiometric: () -> Unit, onShowRegister: () -> Unit, onShowLogin: () -> Unit,
     showRecoveryInput: Boolean, onShowRecovery: () -> Unit
 ) {
@@ -667,6 +903,7 @@ private fun AuthContent(
                         AuthScreen.REGISTER -> "Создать хранилище"
                         AuthScreen.RECOVERY -> "Восстановление доступа"
                         AuthScreen.RESET_PIN -> "Новый PIN-код"
+                        AuthScreen.UPGRADE_KEY -> "Обновление защиты"
                         AuthScreen.LOGIN -> "Добро пожаловать"
                     },
                     style = MaterialTheme.typography.headlineSmall,
@@ -680,7 +917,7 @@ private fun AuthContent(
                         SecureField("PIN-код · 4–8 цифр", pin, onPin, pinVisible, onPinVisible, true)
                         SecureField("Повторите PIN-код", repeatPin, onRepeatPin, repeatVisible, onRepeatVisible, true)
                         SecureField("Секретный код восстановления · от 8 символов", recovery, onRecovery, recoveryVisible, onRecoveryVisible, false)
-                        Button(onClick = onRegister, Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(16.dp)) { Text("Создать защищённое хранилище") }
+                        Button(onClick = onRegister, Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(16.dp), enabled = !busy) { Text(if (busy) "Создание хранилища…" else "Создать защищённое хранилище") }
                         Text("Секретный код понадобится при блокировке. Не храните его рядом с PIN.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     AuthScreen.LOGIN -> {
@@ -691,8 +928,8 @@ private fun AuthContent(
                             val seconds = (remaining / 1_000 % 60).toInt()
                             Text("Блокировка: %02d:%02d".format(minutes, seconds), color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
                         }
-                        Button(onClick = onLogin, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), enabled = remaining == 0L) { Text("Войти по PIN") }
-                        if (biometricAvailable && remaining == 0L) OutlinedButton(onClick = onBiometric, Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(16.dp)) {
+                        Button(onClick = onLogin, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), enabled = remaining == 0L && !busy) { Text(if (busy) "Проверка PIN…" else "Войти по PIN") }
+                        if (biometricAvailable && remaining == 0L) OutlinedButton(onClick = onBiometric, Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(16.dp), enabled = !busy) {
                             Icon(Icons.Default.Fingerprint, null); Spacer(Modifier.width(8.dp)); Text("Войти по биометрии")
                         }
                         TextButton(onClick = onShowRecovery, Modifier.align(Alignment.CenterHorizontally)) { Text("Секретный код / восстановление") }
@@ -700,13 +937,18 @@ private fun AuthContent(
                     }
                     AuthScreen.RECOVERY -> {
                         SecureField("Секретный код", recovery, onRecovery, recoveryVisible, onRecoveryVisible, false)
-                        Button(onClick = onVerifyRecovery, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) { Text("Проверить секретный код") }
+                        Button(onClick = onVerifyRecovery, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), enabled = !busy) { Text(if (busy) "Проверка…" else "Проверить секретный код") }
                         TextButton(onClick = onShowLogin) { Text("Назад ко входу") }
                     }
                     AuthScreen.RESET_PIN -> {
                         SecureField("Новый PIN · 4–8 цифр", newPin, onNewPin, pinVisible, onPinVisible, true)
                         SecureField("Повторите новый PIN", repeatNewPin, onRepeatNewPin, repeatVisible, onRepeatVisible, true)
-                        Button(onClick = onResetPin, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) { Text("Сохранить новый PIN и войти") }
+                        Button(onClick = onResetPin, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), enabled = !busy) { Text(if (busy) "Обновление ключа…" else "Сохранить новый PIN и войти") }
+                    }
+                    AuthScreen.UPGRADE_KEY -> {
+                        Text("Старый ключ не был связан с PIN и восстановлением. Подтвердите секретный код, чтобы безопасно создать новый случайный ключ и перешифровать все записи.", style = MaterialTheme.typography.bodyMedium)
+                        SecureField("Секретный код восстановления", recovery, onRecovery, recoveryVisible, onRecoveryVisible, false)
+                        Button(onClick = onCompleteKeyUpgrade, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), enabled = !busy) { Text(if (busy) "Перешифрование…" else "Перешифровать хранилище") }
                     }
                 }
                 if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
@@ -737,7 +979,7 @@ private fun SecureField(label: String, value: String, onValue: (String) -> Unit,
 @Composable
 private fun VaultContent(
     entries: List<Entry>, iconRevision: Int, search: String, onSearch: (String) -> Unit,
-    onSettings: () -> Unit, onLock: () -> Unit, onAdd: () -> Unit, onOpen: (Entry) -> Unit
+    onSettings: () -> Unit, onLock: () -> Unit, onAdd: () -> Unit, onOpen: (Entry) -> Unit, onSecurityCheck: () -> Unit
 ) {
     Scaffold(
         topBar = {
@@ -754,13 +996,17 @@ private fun VaultContent(
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 18.dp)) {
-            Text("Ваши пароли", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            Text("${entries.size} сохранённых записей", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(14.dp))
+            Text("Ваше хранилище", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Text("${entries.count { it.type == EntryType.LOGIN }} паролей · ${entries.count { it.type == EntryType.SECURE_NOTE }} защищённых заметок", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = onSecurityCheck, contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)) {
+                Text("Проверить безопасность паролей  ·  ${PasswordAuditor.audit(entries).findings.size} рекомендаций")
+            }
+            Spacer(Modifier.height(10.dp))
             OutlinedTextField(search, onSearch, Modifier.fillMaxWidth(), placeholder = { Text("Поиск по названию, логину или адресу") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true, shape = RoundedCornerShape(16.dp))
             Spacer(Modifier.height(12.dp))
             val filtered = entries.filter {
-                it.title.contains(search, true) || it.username.contains(search, true) || it.site.contains(search, true)
+                it.title.contains(search, true) || it.username.contains(search, true) ||
+                    it.site.contains(search, true) || it.note.contains(search, true)
             }
             if (filtered.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -777,8 +1023,12 @@ private fun VaultContent(
                                 EntryIcon(entry, Modifier.size(46.dp), iconRevision)
                                 Column(Modifier.weight(1f).padding(start = 13.dp)) {
                                     Text(entry.title, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                                    Text(entry.username, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                                    if (entry.site.isNotBlank()) Text(entry.site, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                    Text(
+                                        if (entry.type == EntryType.SECURE_NOTE) "Защищённая заметка" else entry.username,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    if (entry.type == EntryType.LOGIN && entry.site.isNotBlank()) Text(entry.site, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                                 }
                                 Text("›", fontSize = 28.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -793,8 +1043,8 @@ private fun VaultContent(
 @Composable
 private fun EntryIcon(entry: Entry, modifier: Modifier = Modifier, iconRevision: Int = 0) {
     val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(initialValue = null, entry.site, iconRevision) {
-        value = FaviconStore.loadCachedOrPackage(context, entry.site)
+    val bitmap by produceState<Bitmap?>(initialValue = null, entry.site, entry.type, iconRevision) {
+        value = if (entry.type == EntryType.LOGIN) FaviconStore.loadCachedOrPackage(context, entry.site) else null
     }
     Box(
         modifier = modifier.clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer),
@@ -835,19 +1085,43 @@ private fun EntryDetail(entry: Entry, iconRevision: Int, onBack: () -> Unit, onE
             Text(entry.title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(16.dp))
-        DetailField("Сайт / приложение", entry.site, onCopy)
-        DetailField("Логин", entry.username, onCopy)
-        Card(Modifier.fillMaxWidth().padding(vertical = 6.dp), shape = RoundedCornerShape(18.dp)) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Пароль", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (showPassword) entry.password else "••••••••••••", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                    IconButton(onClick = { showPassword = !showPassword }) { Icon(if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Показать пароль") }
-                    IconButton(onClick = { onCopy(entry.password) }) { Icon(Icons.Default.ContentCopy, "Копировать пароль") }
+        if (entry.type == EntryType.SECURE_NOTE) {
+            DetailField("Содержимое защищённой заметки", entry.note, onCopy)
+        } else {
+            DetailField("Сайт / приложение", entry.site, onCopy)
+            DetailField("Логин", entry.username, onCopy)
+            Card(Modifier.fillMaxWidth().padding(vertical = 6.dp), shape = RoundedCornerShape(18.dp)) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Пароль", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (showPassword) entry.password else "••••••••••••", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                        IconButton(onClick = { showPassword = !showPassword }) { Icon(if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Показать пароль") }
+                        IconButton(onClick = { onCopy(entry.password) }) { Icon(Icons.Default.ContentCopy, "Копировать пароль") }
+                    }
                 }
             }
         }
-        if (entry.note.isNotBlank()) DetailField("Заметка", entry.note, onCopy)
+        if (entry.type == EntryType.LOGIN && entry.totpSecret.isNotBlank()) {
+            val currentTotp by produceState<TotpGenerator.Code?>(initialValue = null, key1 = entry.totpSecret) {
+                while (true) {
+                    value = runCatching { TotpGenerator.current(entry.totpSecret) }.getOrNull()
+                    delay(1_000)
+                }
+            }
+            Card(Modifier.fillMaxWidth().padding(vertical = 6.dp), shape = RoundedCornerShape(18.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text("Код двухфакторной аутентификации", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(currentTotp?.value ?: "------", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                        IconButton(onClick = { currentTotp?.value?.let(onCopy) }, enabled = currentTotp != null) {
+                            Icon(Icons.Default.ContentCopy, "Копировать код 2FA")
+                        }
+                    }
+                    Text(currentTotp?.let { "Новый код через ${it.secondsRemaining} с" } ?: "Не удалось прочитать секрет TOTP", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+        if (entry.type == EntryType.LOGIN && entry.note.isNotBlank()) DetailField("Заметка", entry.note, onCopy)
     }
 }
 
@@ -860,6 +1134,48 @@ private fun DetailField(label: String, value: String, onCopy: (String) -> Unit) 
                 Text(value.ifBlank { "—" }, style = MaterialTheme.typography.bodyLarge)
             }
             if (value.isNotBlank()) IconButton(onClick = { onCopy(value) }) { Icon(Icons.Default.ContentCopy, "Копировать") }
+        }
+    }
+}
+
+@Composable
+private fun SecurityCheckContent(entries: List<Entry>, onBack: () -> Unit) {
+    val report = remember(entries) { PasswordAuditor.audit(entries) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад") }
+            Text("Проверка безопасности", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(12.dp))
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${report.totalEntries} записей проверено", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("${report.weakCount} записей со слабыми паролями · ${report.reusedCount} записей используют повторяющиеся пароли")
+                Text("Проверка выполняется локально. Пароли и их хеши не отправляются в интернет.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        if (report.findings.isEmpty()) {
+            Text("Проблем не найдено по локальным правилам проверки.", style = MaterialTheme.typography.titleMedium)
+            Text("Это не означает, что пароль не встречался в известных утечках: онлайн-проверка утечек намеренно не выполняется.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Text("Рекомендации", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            report.findings.forEach { finding ->
+                Card(Modifier.fillMaxWidth().padding(vertical = 5.dp), shape = RoundedCornerShape(17.dp)) {
+                    Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(finding.title, fontWeight = FontWeight.SemiBold)
+                        val descriptions = finding.reasons.map { reason ->
+                            when (reason) {
+                                PasswordFindingReason.SHORT -> "Короче 12 символов"
+                                PasswordFindingReason.LOW_DIVERSITY -> "Мало разнообразных символов или повторяющийся шаблон"
+                                PasswordFindingReason.COMMON_PATTERN -> "Распространённый или простой пароль"
+                                PasswordFindingReason.REUSED -> "Такой же пароль используется в другой записи"
+                            }
+                        }
+                        descriptions.forEach { Text("• $it", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+                    }
+                }
+            }
         }
     }
 }
@@ -884,7 +1200,8 @@ private fun SettingsContent(
         }
         SettingsCard("Защита") {
             SettingSwitch("Предлагать биометрию при входе", biometric, onBiometric, enabled = biometricAvailable || biometric)
-            Text("Доступность: ${if (biometricAvailable) "биометрия поддерживается" else "биометрия не настроена"}", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            Text("Доступность устройства: ${if (biometricAvailable) "BIOMETRIC_STRONG доступна" else "сильная биометрия не настроена"}", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            Text("При включении PIN-ключ будет дополнительно обёрнут ключом Android Keystore, который требует подтверждения биометрией при каждом использовании. Если биометрия будет переустановлена, потребуется вход по PIN и повторная настройка.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             OutlinedButton(onClick = onChangePin, Modifier.fillMaxWidth()) { Text("Сменить PIN-код") }
             OutlinedButton(onClick = onChangeRecovery, Modifier.fillMaxWidth()) { Text("Сменить секретный код") }
             Text("Автоблокировка", fontWeight = FontWeight.SemiBold)
@@ -939,18 +1256,42 @@ private fun EntryEditorDialog(old: Entry?, onSave: (Entry) -> Unit, onDismiss: (
     var username by remember(old?.id) { mutableStateOf(old?.username.orEmpty()) }
     var password by remember(old?.id) { mutableStateOf(old?.password.orEmpty()) }
     var note by remember(old?.id) { mutableStateOf(old?.note.orEmpty()) }
+    var totpSecret by remember(old?.id) { mutableStateOf(old?.totpSecret.orEmpty()) }
+    var type by remember(old?.id) { mutableStateOf(old?.type ?: EntryType.LOGIN) }
     var visible by remember { mutableStateOf(false) }
     var validation by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (old == null) "Новая запись" else "Редактирование") },
         text = {
-            Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Column(Modifier.heightIn(max = 540.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Text("Тип записи", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = type == EntryType.LOGIN, onClick = { type = EntryType.LOGIN })
+                    Text("Логин и пароль")
+                    Spacer(Modifier.width(12.dp))
+                    RadioButton(selected = type == EntryType.SECURE_NOTE, onClick = { type = EntryType.SECURE_NOTE })
+                    Text("Защищённая заметка")
+                }
                 OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(), label = { Text("Название") }, singleLine = true)
-                OutlinedTextField(site, { site = it }, Modifier.fillMaxWidth(), label = { Text("URL сайта или package:com.example.app") }, singleLine = true)
-                OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("Логин") }, singleLine = true)
-                OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, singleLine = true, visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(), trailingIcon = { IconButton(onClick = { visible = !visible }) { Icon(if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Показать пароль") } })
-                OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text("Заметка (необязательно)") }, minLines = 2)
+                if (type == EntryType.LOGIN) {
+                    OutlinedTextField(site, { site = it }, Modifier.fillMaxWidth(), label = { Text("URL сайта или package:com.example.app") }, singleLine = true)
+                    OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("Логин") }, singleLine = true)
+                    OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, singleLine = true, visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(), trailingIcon = { IconButton(onClick = { visible = !visible }) { Icon(if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Показать пароль") } })
+                    OutlinedButton(onClick = { password = PasswordGenerator.generate(length = 20) }, Modifier.fillMaxWidth()) {
+                        Text("Сгенерировать надёжный пароль")
+                    }
+                    OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text("Заметка (необязательно)") }, minLines = 2)
+                    OutlinedTextField(totpSecret, { totpSecret = it }, Modifier.fillMaxWidth(), label = { Text("Секрет 2FA · Base32 или otpauth://totp") }, minLines = 2)
+                } else {
+                    OutlinedTextField(
+                        note, { note = it }, Modifier.fillMaxWidth(),
+                        label = { Text("Текст защищённой заметки") },
+                        placeholder = { Text("Личные записи, коды восстановления, важная информация…") },
+                        minLines = 5
+                    )
+                    Text("Содержимое хранится локально в зашифрованном хранилище и не участвует в автозаполнении паролей.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
                 if (validation.isNotBlank()) Text(validation, color = MaterialTheme.colorScheme.error)
             }
         },
@@ -958,10 +1299,21 @@ private fun EntryEditorDialog(old: Entry?, onSave: (Entry) -> Unit, onDismiss: (
             TextButton(onClick = {
                 when {
                     title.isBlank() -> validation = "Укажите название записи"
-                    site.isBlank() -> validation = "Укажите URL или пакет приложения"
-                    username.isBlank() -> validation = "Укажите логин"
-                    password.isBlank() -> validation = "Укажите пароль"
-                    else -> onSave(Entry(old?.id ?: 0L, title.trim(), site.trim(), username, password, note))
+                    type == EntryType.SECURE_NOTE && note.isBlank() -> validation = "Введите текст защищённой заметки"
+                    type == EntryType.LOGIN && site.isBlank() -> validation = "Укажите URL или пакет приложения"
+                    type == EntryType.LOGIN && username.isBlank() -> validation = "Укажите логин"
+                    type == EntryType.LOGIN && password.isBlank() -> validation = "Укажите пароль"
+                    else -> {
+                        val normalizedTotp = if (type == EntryType.LOGIN) runCatching {
+                            if (totpSecret.isBlank()) "" else TotpGenerator.extractSecret(totpSecret)
+                        }.getOrElse { validation = it.message ?: "Неверный секрет 2FA"; return@TextButton } else ""
+                        val entry = if (type == EntryType.SECURE_NOTE) {
+                            Entry(id = old?.id ?: 0L, title = title.trim(), note = note.trim(), type = EntryType.SECURE_NOTE)
+                        } else {
+                            Entry(id = old?.id ?: 0L, title = title.trim(), site = site.trim(), username = username, password = password, note = note, totpSecret = normalizedTotp, type = EntryType.LOGIN)
+                        }
+                        onSave(entry)
+                    }
                 }
             }) { Text("Сохранить") }
         },
@@ -992,9 +1344,16 @@ private fun isPotentiallyRootedDevice(): Boolean {
     return indicators.any { path -> runCatching { File(path).exists() }.getOrDefault(false) }
 }
 
-private fun showBiometricPrompt(activity: ComponentActivity, onSuccess: () -> Unit, onFallback: () -> Unit) {
+private fun showBiometricCryptoPrompt(
+    activity: ComponentActivity,
+    cipher: Cipher,
+    title: String,
+    subtitle: String,
+    onSuccess: (Cipher) -> Unit,
+    onFallback: () -> Unit
+) {
     val manager = BiometricManager.from(activity)
-    if (manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) != BiometricManager.BIOMETRIC_SUCCESS) {
+    if (manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) != BiometricManager.BIOMETRIC_SUCCESS) {
         onFallback()
         return
     }
@@ -1002,7 +1361,8 @@ private fun showBiometricPrompt(activity: ComponentActivity, onSuccess: () -> Un
     val prompt = BiometricPrompt(activity, executor, object : BiometricPrompt.AuthenticationCallback() {
         override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
             super.onAuthenticationSucceeded(result)
-            onSuccess()
+            val authenticatedCipher = result.cryptoObject?.cipher
+            if (authenticatedCipher == null) onFallback() else onSuccess(authenticatedCipher)
         }
         override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
             super.onAuthenticationError(errorCode, errString)
@@ -1011,10 +1371,10 @@ private fun showBiometricPrompt(activity: ComponentActivity, onSuccess: () -> Un
         override fun onAuthenticationFailed() { super.onAuthenticationFailed() }
     })
     val info = BiometricPrompt.PromptInfo.Builder()
-        .setTitle("Вход в KeyNode")
-        .setSubtitle("Подтвердите личность для открытия хранилища")
-        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+        .setTitle(title)
+        .setSubtitle(subtitle)
+        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
         .setNegativeButtonText("Использовать PIN")
         .build()
-    prompt.authenticate(info)
+    prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
 }

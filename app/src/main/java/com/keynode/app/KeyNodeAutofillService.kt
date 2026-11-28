@@ -93,23 +93,20 @@ class KeyNodeAutofillService : AutofillService() {
                     throw SecurityException("Подпись приложения изменилась; сначала подтвердите новый источник в KeyNode")
                 }
             }
-            // A system save prompt authorizes saving the credentials, but does not silently
-            // establish trust in the app signer. Signer pinning requires the explicit
-            // origin-confirmation step in AutofillAuthActivity.
 
-            val vault = Vault(this, profile)
-            try {
-                val existing = vault.list().firstOrNull {
-                    it.site.equals(site, ignoreCase = true) && it.username == captured.username
-                }
-                if (existing != null) {
-                    vault.save(existing.copy(title = title, password = captured.password))
-                } else {
-                    vault.save(Entry(title = title, site = site, username = captured.username, password = captured.password))
-                }
-            } finally {
-                vault.close()
+            // SaveRequest is not a vault unlock. Never write directly through the legacy Keystore
+            // path here: launch a FLAG_SECURE Activity which requires explicit origin confirmation
+            // and PIN/biometric unwrapping of the profile DEK before touching SQLite.
+            val saveIntent = Intent(this, AutofillSaveActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(AutofillSaveActivity.EXTRA_PROFILE, profile)
+                putExtra(AutofillSaveActivity.EXTRA_TITLE, title)
+                putExtra(AutofillSaveActivity.EXTRA_SITE, site)
+                putExtra(AutofillSaveActivity.EXTRA_USERNAME, captured.username)
+                putExtra(AutofillSaveActivity.EXTRA_PASSWORD, captured.password)
+                putExtra(AutofillSaveActivity.EXTRA_SOURCE_PACKAGE, fields.packageName)
             }
+            startActivity(saveIntent)
             callback.onSuccess()
         } catch (_: Exception) {
             callback.onFailure("Не удалось сохранить учётные данные в KeyNode")

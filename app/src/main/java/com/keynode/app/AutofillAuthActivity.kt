@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
+import javax.crypto.Cipher
 
 /** Separate, secure Activity used by Android's Autofill authentication PendingIntent. */
 class AutofillAuthActivity : ComponentActivity() {
@@ -58,9 +59,12 @@ class AutofillAuthActivity : ComponentActivity() {
             return cancel("Не удалось проверить подпись приложения. Автозаполнение отменено.")
         }
         previouslyPinnedFingerprint = profilePrefs.getString(prefKey("autofill_cert_${Vault.profileToken(fields.packageName)}"), null)
-        val biometricEnabled = profilePrefs.getBoolean(prefKey("biometric"), true)
+        if (!ProfileKeyProtection.hasPinWrap(this, profile)) {
+            return cancel("Профиль ещё не обновлён до защищённого ключа. Откройте KeyNode, войдите и завершите обновление защиты.")
+        }
+        val biometricEnabled = profilePrefs.getBoolean(prefKey("biometric"), false) && ProfileKeyProtection.hasBiometricWrap(this, profile)
         val biometricAvailable = BiometricManager.from(this)
-            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) == BiometricManager.BIOMETRIC_SUCCESS
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
         showOriginConfirmation {
             if (biometricEnabled && biometricAvailable) startBiometricPrompt() else showPinDialog()
         }
@@ -100,15 +104,26 @@ class AutofillAuthActivity : ComponentActivity() {
     private fun startBiometricPrompt() {
         if (biometricStarted || isFinishing) return
         biometricStarted = true
+        val cipher = runCatching { ProfileKeyProtection.prepareBiometricDecrypt(this, profile) }.getOrElse {
+            ProfileKeyProtection.clearInvalidBiometric(this, profile)
+            profilePrefs.edit().putBoolean(prefKey("biometric"), false).apply()
+            if (!isFinishing) showPinDialog()
+            return
+        }
         val executor: Executor = ContextCompat.getMainExecutor(this)
         val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 super.onAuthenticationSucceeded(result)
-                completeAuthentication()
+                val authenticatedCipher = result.cryptoObject?.cipher
+                if (authenticatedCipher == null) return cancel("Биометрическая операция не подтверждена")
+                runCatching { ProfileKeyProtection.finishBiometricDecrypt(profile, authenticatedCipher) }
+                    .onSuccess { completeAuthentication(it) }
+                    .onFailure { cancel("Не удалось расшифровать ключ хранилища") }
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                 super.onAuthenticationError(errorCode, errString)
+                ProfileKeyProtection.cancelPendingBiometric(profile)
                 if (!isFinishing) showPinDialog()
             }
 
@@ -119,11 +134,11 @@ class AutofillAuthActivity : ComponentActivity() {
         })
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
             .setTitle("Разблокировать KeyNode")
-            .setSubtitle("Подтвердите доступ перед подстановкой пароля")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+            .setSubtitle("Биометрия разрешит расшифровку ключа хранилища")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .setNegativeButtonText("Использовать PIN")
             .build()
-        prompt.authenticate(promptInfo)
+        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
     }
 
     private fun showPinDialog() {
@@ -165,12 +180,18 @@ class AutofillAuthActivity : ComponentActivity() {
                     checkingPin = false
                     confirmButton.isEnabled = true
                     if (valid) {
+                        val dataKey = runCatching {
+                            withContext(Dispatchers.Default) { ProfileKeyProtection.unlockWithPin(this@AutofillAuthActivity, profile, pin) }
+                        }.getOrElse {
+                            dialog.dismiss()
+                            return@launch cancel("Не удалось разблокировать ключ. Откройте KeyNode и проверьте профиль.")
+                        }
                         profilePrefs.edit()
                             .putLong(prefKey("failed_attempts"), 0L)
                             .putLong(prefKey("locked_until"), 0L)
                             .apply()
                         dialog.dismiss()
-                        completeAuthentication()
+                        completeAuthentication(dataKey)
                     } else {
                         val failures = profilePrefs.getLong(prefKey("failed_attempts"), 0L).toInt() + 1
                         val editor = profilePrefs.edit().putLong(prefKey("failed_attempts"), failures.toLong())
@@ -194,18 +215,20 @@ class AutofillAuthActivity : ComponentActivity() {
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
     }
 
-    private fun completeAuthentication() {
-        if (isFinishing) return
+    private fun completeAuthentication(dataKey: ByteArray) {
+        if (isFinishing) { dataKey.fill(0); return }
         try {
-            val vault = Vault(this, profile)
-            val allEntries = try { vault.list() } finally { vault.close() }
+            val vault = Vault(this, profile, dataKey)
+            dataKey.fill(0)
+            val allEntries = try { vault.list() } finally { vault.closeAndClear() }
             // Trust/pin the caller only after the user has also passed PIN/biometric auth.
             profilePrefs.edit().putString(
                 prefKey("autofill_cert_${Vault.profileToken(fields.packageName)}"),
                 sourceFingerprint
             ).apply()
             val matching = allEntries.filter { entry ->
-                CredentialMatcher.matches(entry.site, fields.webDomain, fields.packageName.takeIf { fields.webDomain.isNullOrBlank() })
+                entry.type == EntryType.LOGIN && entry.password.isNotEmpty() &&
+                    CredentialMatcher.matches(entry.site, fields.webDomain, fields.packageName.takeIf { fields.webDomain.isNullOrBlank() })
             }
             val response = buildFillResponse(matching)
             if (matching.isEmpty()) {
@@ -217,6 +240,7 @@ class AutofillAuthActivity : ComponentActivity() {
             setResult(Activity.RESULT_OK, result)
             finish()
         } catch (_: Exception) {
+            dataKey.fill(0)
             cancel("Не удалось безопасно открыть хранилище")
         }
     }

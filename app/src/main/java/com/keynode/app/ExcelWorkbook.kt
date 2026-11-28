@@ -12,7 +12,7 @@ import java.util.zip.ZipOutputStream
 
 /** Minimal OOXML .xlsx reader/writer. Uses inline strings, so there is no sharedStrings part. */
 object ExcelWorkbook {
-    val headers = listOf("Название", "URL или пакет", "Логин", "Пароль", "Заметка")
+    val headers = listOf("Название", "URL или пакет", "Логин", "Пароль", "Заметка", "Секрет TOTP", "Тип записи")
     private const val MAX_ROWS = 5_000
     private const val MAX_CELL_CHARS = 32_767
     private const val MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
@@ -52,7 +52,10 @@ object ExcelWorkbook {
                 append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
                 appendRow(1, headers)
                 entries.forEachIndexed { index, entry ->
-                    appendRow(index + 2, listOf(entry.title, entry.site, entry.username, entry.password, entry.note))
+                    appendRow(index + 2, listOf(
+                        entry.title, entry.site, entry.username, entry.password,
+                        entry.note, entry.totpSecret, entry.type.name
+                    ))
                 }
                 append("</sheetData></worksheet>")
             }
@@ -97,23 +100,50 @@ object ExcelWorkbook {
         require(rows.isNotEmpty()) { "Лист Excel пуст" }
 
         val headerRow = rows.first()
-        require(headerRow.keys.all { it in 0..4 }) { "В заголовке обнаружены лишние столбцы" }
-        val actualHeaders = (0..4).map { headerRow[it].orEmpty() }
-        require(actualHeaders == headers) {
-            "Неверные заголовки первой строки. Ожидаются: ${headers.joinToString("; ")}"
+        val columnCount = when (headerRow.keys.maxOrNull()?.plus(1)) {
+            5 -> 5 // legacy 1.0–1.4 workbooks
+            6 -> 6 // legacy 1.5–1.6 workbooks
+            7 -> 7 // current format with standalone secure notes
+            else -> throw IllegalArgumentException("Ожидается 5, 6 или 7 столбцов фиксированного формата KeyNode")
+        }
+        require(headerRow.keys.all { it in 0 until columnCount }) { "В заголовке обнаружены лишние столбцы" }
+        val actualHeaders = (0 until columnCount).map { headerRow[it].orEmpty() }
+        require(actualHeaders == headers.take(columnCount)) {
+            "Неверные заголовки первой строки. Ожидаются: ${headers.take(columnCount).joinToString("; ")}"
         }
         require(rows.size - 1 <= MAX_ROWS) { "Превышен лимит записей: $MAX_ROWS" }
 
         return rows.drop(1).mapIndexed { index, row ->
             val sheetRow = index + 2
-            val values = (0..4).map { row[it].orEmpty() }
-            require(row.keys.all { it in 0..4 }) { "Строка $sheetRow: обнаружены лишние столбцы" }
+            require(row.keys.all { it in 0 until columnCount }) { "Строка $sheetRow: обнаружены лишние столбцы" }
+            val values = (0 until columnCount).map { row[it].orEmpty() }
             require(values.all { it.length <= MAX_CELL_CHARS }) { "Строка $sheetRow: превышен лимит Excel в $MAX_CELL_CHARS символов на ячейку" }
             require(values[0].isNotBlank()) { "Строка $sheetRow: не заполнено название" }
-            require(values[1].isNotBlank()) { "Строка $sheetRow: не заполнен URL или пакет приложения" }
-            require(values[2].isNotBlank()) { "Строка $sheetRow: не заполнен логин" }
-            require(values[3].isNotBlank()) { "Строка $sheetRow: не заполнен пароль" }
-            Entry(title = values[0], site = values[1], username = values[2], password = values[3], note = values[4])
+            val type = when (values.getOrElse(6) { "LOGIN" }.ifBlank { "LOGIN" }) {
+                "LOGIN" -> EntryType.LOGIN
+                "SECURE_NOTE" -> EntryType.SECURE_NOTE
+                else -> throw IllegalArgumentException("Строка $sheetRow: неизвестный тип записи (допустимо LOGIN или SECURE_NOTE)")
+            }
+            val totp = values.getOrElse(5) { "" }.let { raw ->
+                if (raw.isBlank()) "" else TotpGenerator.extractSecret(raw)
+            }
+            when (type) {
+                EntryType.LOGIN -> {
+                    require(values[1].isNotBlank()) { "Строка $sheetRow: не заполнен URL или пакет приложения" }
+                    require(values[2].isNotBlank()) { "Строка $sheetRow: не заполнен логин" }
+                    require(values[3].isNotBlank()) { "Строка $sheetRow: не заполнен пароль" }
+                }
+                EntryType.SECURE_NOTE -> {
+                    require(values[4].isNotBlank()) { "Строка $sheetRow: не заполнено содержимое защищённой заметки" }
+                    require(values[1].isBlank() && values[2].isBlank() && values[3].isBlank() && totp.isBlank()) {
+                        "Строка $sheetRow: поля URL, логин, пароль и TOTP должны быть пустыми у защищённой заметки"
+                    }
+                }
+            }
+            Entry(
+                title = values[0], site = values[1], username = values[2],
+                password = values[3], note = values[4], totpSecret = totp, type = type
+            )
         }
     }
 

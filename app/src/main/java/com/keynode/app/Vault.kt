@@ -13,10 +13,11 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /** Per-profile encrypted local store. The database filename and Keystore alias are
  * derived from the normalized profile id; profile names never enter SQL identifiers. */
-class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
+class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) : SQLiteOpenHelper(
     context.applicationContext,
     "vault_${profileToken(profileId)}.db",
     null,
@@ -25,6 +26,8 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
     private val appContext = context.applicationContext
     private val profileId = ProfileAuth.normalizeProfile(profileId)
     private val keyAlias = "KeyNodeVault_${profileToken(this.profileId)}"
+    private val masterKeyMaterial: ByteArray? = masterKey?.clone()?.also { require(it.size == 32) { "Vault key must be 256 bits" } }
+    private var cleared = false
 
     init { migrateLegacySingleProfileIfNeeded() }
 
@@ -42,19 +45,26 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
                 "site TEXT NOT NULL," +
                 "username TEXT NOT NULL," +
                 "password TEXT NOT NULL," +
-                "note TEXT NOT NULL DEFAULT ''" +
+                "note TEXT NOT NULL DEFAULT ''," +
+                "totp_secret TEXT NOT NULL DEFAULT ''," +
+                "entry_type TEXT NOT NULL DEFAULT 'LOGIN'" +
                 ")"
         )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Schema changes must be introduced as explicit, data-preserving migrations.
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE entries ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''")
+        }
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE entries ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'LOGIN'")
+        }
     }
 
     override fun list(): List<Entry> {
         val result = mutableListOf<Entry>()
         readableDatabase.rawQuery(
-            "SELECT id,title,site,username,password,note FROM entries ORDER BY title COLLATE NOCASE",
+            "SELECT id,title,site,username,password,note,totp_secret,entry_type FROM entries ORDER BY title COLLATE NOCASE",
             null
         ).use { cursor ->
             while (cursor.moveToNext()) {
@@ -64,7 +74,9 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
                     site = decrypt(cursor.getString(2)),
                     username = decrypt(cursor.getString(3)),
                     password = decrypt(cursor.getString(4)),
-                    note = decrypt(cursor.getString(5))
+                    note = decrypt(cursor.getString(5)),
+                    totpSecret = decrypt(cursor.getString(6)),
+                    type = runCatching { EntryType.valueOf(cursor.getString(7)) }.getOrDefault(EntryType.LOGIN)
                 )
             }
         }
@@ -75,18 +87,18 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
     override fun save(entry: Entry) {
         val values = arrayOf(
             encrypt(entry.title), encrypt(entry.site), encrypt(entry.username),
-            encrypt(entry.password), encrypt(entry.note)
+            encrypt(entry.password), encrypt(entry.note), encrypt(entry.totpSecret)
         )
         val db = writableDatabase
         if (entry.id == 0L) {
             db.execSQL(
-                "INSERT INTO entries(title,site,username,password,note) VALUES(?,?,?,?,?)",
-                values
+                "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type) VALUES(?,?,?,?,?,?,?)",
+                values + arrayOf(entry.type.name)
             )
         } else {
             db.execSQL(
-                "UPDATE entries SET title=?,site=?,username=?,password=?,note=? WHERE id=?",
-                arrayOf<Any>(values[0], values[1], values[2], values[3], values[4], entry.id)
+                "UPDATE entries SET title=?,site=?,username=?,password=?,note=?,totp_secret=?,entry_type=? WHERE id=?",
+                arrayOf<Any>(values[0], values[1], values[2], values[3], values[4], values[5], entry.type.name, entry.id)
             )
         }
     }
@@ -102,10 +114,10 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
             db.delete("entries", null, null)
             entries.forEach { entry ->
                 db.execSQL(
-                    "INSERT INTO entries(title,site,username,password,note) VALUES(?,?,?,?,?)",
+                    "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type) VALUES(?,?,?,?,?,?,?)",
                     arrayOf(
                         encrypt(entry.title), encrypt(entry.site), encrypt(entry.username),
-                        encrypt(entry.password), encrypt(entry.note)
+                        encrypt(entry.password), encrypt(entry.note), encrypt(entry.totpSecret), entry.type.name
                     )
                 )
             }
@@ -185,6 +197,8 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
     }
 
     private fun getOrCreateKey(): SecretKey {
+        if (cleared) throw IllegalStateException("Хранилище закрыто")
+        masterKeyMaterial?.let { return SecretKeySpec(it, "AES") }
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         (keyStore.getKey(keyAlias, null) as? SecretKey)?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
@@ -202,8 +216,23 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
         return generator.generateKey()
     }
 
+    /** Zeroes the in-memory DEK and closes SQLite handles when the vault is locked. */
+    fun closeAndClear() {
+        if (!cleared) {
+            close()
+            masterKeyMaterial?.fill(0)
+            cleared = true
+        }
+    }
+
+    /** A short-lived copy used only to re-wrap the DEK after changing a profile credential. */
+    fun copyDataKeyForRewrap(): ByteArray {
+        check(!cleared) { "Хранилище закрыто" }
+        return masterKeyMaterial?.clone() ?: error("Legacy vault key is not exportable")
+    }
+
     companion object {
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 4
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val GCM_IV_BYTES = 12
@@ -224,11 +253,15 @@ interface VaultRepository {
     fun replaceAll(entries: List<Entry>)
 }
 
+enum class EntryType { LOGIN, SECURE_NOTE }
+
 data class Entry(
     val id: Long = 0,
     val title: String,
-    val site: String,
-    val username: String,
-    val password: String,
-    val note: String = ""
+    val site: String = "",
+    val username: String = "",
+    val password: String = "",
+    val note: String = "",
+    val totpSecret: String = "",
+    val type: EntryType = EntryType.LOGIN
 )

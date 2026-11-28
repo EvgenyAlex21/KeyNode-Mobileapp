@@ -16,12 +16,27 @@ class BackupAndImportTest {
     @Test
     fun xlsxRoundTripPreservesUnicodeAndValues() {
         val original = listOf(
-            Entry(title = "Почта", site = "https://example.com/login", username = "user@example.com", password = "p@ss<&\"word", note = "Заметка\nвторая строка"),
+            Entry(title = "Почта", site = "https://example.com/login", username = "user@example.com", password = "p@ss<&\"word", note = "Заметка\nвторая строка", totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
             Entry(title = "Банк", site = "com.example.bank", username = "12345", password = "секрет")
         )
         val bytes = ByteArrayOutputStream().also { ExcelWorkbook.write(original, it) }.toByteArray()
         val restored = ExcelWorkbook.read(ByteArrayInputStream(bytes))
         assertEquals(original, restored)
+    }
+
+
+    @Test
+    fun importRemainsCompatibleWithFiveColumnPreTotpWorkbooks() {
+        val source = ByteArrayOutputStream().also {
+            ExcelWorkbook.write(listOf(Entry(title = "Old", site = "https://example.org", username = "u", password = "p", note = "legacy note")), it)
+        }.toByteArray()
+        val legacy = rewriteSheet(source) { sheet ->
+            Regex("<c r=\"[FG]\\d+\"[^>]*>.*?</c>").replace(sheet, "")
+        }
+        val restored = ExcelWorkbook.read(ByteArrayInputStream(legacy))
+        assertEquals(1, restored.size)
+        assertEquals("legacy note", restored.single().note)
+        assertEquals("", restored.single().totpSecret)
     }
 
     @Test
@@ -47,6 +62,47 @@ class BackupAndImportTest {
         }
         assertThrows(IllegalArgumentException::class.java) {
             ExcelWorkbook.read(ByteArrayInputStream(changed))
+        }
+    }
+
+    @Test
+    fun importRemainsCompatibleWithSixColumnPreSecureNoteWorkbooks() {
+        val source = ByteArrayOutputStream().also {
+            ExcelWorkbook.write(listOf(Entry(title = "Old", site = "https://example.org", username = "u", password = "p", totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")), it)
+        }.toByteArray()
+        val legacy = rewriteSheet(source) { sheet ->
+            Regex("<c r=\"G\\d+\"[^>]*>.*?</c>").replace(sheet, "")
+        }
+        val restored = ExcelWorkbook.read(ByteArrayInputStream(legacy)).single()
+        assertEquals(EntryType.LOGIN, restored.type)
+        assertEquals("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", restored.totpSecret)
+    }
+
+    @Test
+    fun secureNotesRoundTripThroughNewSevenColumnWorkbook() {
+        val note = Entry(title = "Коды восстановления", note = "Секретная строка\nвторая строка", type = EntryType.SECURE_NOTE)
+        val bytes = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(note), it) }.toByteArray()
+        assertEquals(note, ExcelWorkbook.read(ByteArrayInputStream(bytes)).single())
+    }
+
+    @Test
+    fun secureNoteImportRejectsMissingContent() {
+        val note = Entry(title = "Test", note = "Есть текст", type = EntryType.SECURE_NOTE)
+        val source = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(note), it) }.toByteArray()
+        val invalid = rewriteSheet(source) { it.replace("Есть текст", "") }
+        assertThrows(IllegalArgumentException::class.java) {
+            ExcelWorkbook.read(ByteArrayInputStream(invalid))
+        }
+    }
+
+    @Test
+    fun secureNoteImportRejectsLoginFields() {
+        val login = Entry(title = "Test", site = "https://example.org", username = "u", password = "p")
+        val source = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(login), it) }.toByteArray()
+        val invalid = rewriteSheet(source) { it.replace("LOGIN</t>", "SECURE_NOTE</t>") }
+        // The row still contains URL/login/password, while its type now claims SECURE_NOTE.
+        assertThrows(IllegalArgumentException::class.java) {
+            ExcelWorkbook.read(ByteArrayInputStream(invalid))
         }
     }
 
