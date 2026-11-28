@@ -38,6 +38,7 @@ class AutofillSaveActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         profile = intent.getStringExtra(EXTRA_PROFILE)?.let(ProfileAuth::normalizeProfile)
             ?: return cancel("Профиль не указан")
         if (prefs.getStringSet("profiles", emptySet())?.contains(profile) != true ||

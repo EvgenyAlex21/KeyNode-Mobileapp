@@ -38,6 +38,7 @@ class AutofillAuthActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
 
         val structure = assistStructureFromIntent() ?: return cancel("Не удалось определить поля формы")
         fields = AutofillStructureParser.parse(structure) ?: return cancel("Форма не распознана как форма входа")

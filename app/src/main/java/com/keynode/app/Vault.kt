@@ -37,7 +37,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
-        db.rawQuery("PRAGMA secure_delete=ON", null).use { cursor -> cursor.moveToFirst() }
+        db.execSQL("PRAGMA secure_delete=ON")
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -365,30 +365,13 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         val cleanName = fileName.substringAfterLast('/').substringAfterLast('\\').filter { it >= ' ' && it != '\u007f' }.take(120).ifBlank { "attachment.bin" }
         val cleanMime = mimeType.substringBefore(';').take(120).ifBlank { "application/octet-stream" }
         val file = attachmentFile(id)
-        val directory = file.parentFile ?: throw IOException("Не удалось определить каталог вложений")
-        if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory) {
-            throw IOException("Не удалось создать защищённый каталог вложений")
-        }
+        file.parentFile?.mkdirs()
         try {
-            val remainingTotal = MAX_TOTAL_ATTACHMENT_BYTES - currentTotal
-            val allowed = minOf(maxBytes.toLong(), remainingTotal).toInt()
-            require(allowed > 0) { "Достигнут общий лимит вложений 100 МБ" }
-            val attachmentKey = getOrCreateKey()
-            val output = FileOutputStream(file)
-            val written = AttachmentFileCrypto.encrypt(
-                input,
-                output,
-                attachmentKey,
-                attachmentAad(id),
-                allowed
-            )
-            val expectedEncryptedLength = 12L + written + 16L
-            require(file.isFile && file.length() == expectedEncryptedLength) {
-                "Зашифрованный файл вложения записан не полностью"
+            val allowed = minOf(maxBytes.toLong(), MAX_TOTAL_ATTACHMENT_BYTES - currentTotal).coerceAtLeast(0).toInt()
+            val written = FileOutputStream(file).use { raw ->
+                AttachmentFileCrypto.encrypt(input, raw, getOrCreateKey(), attachmentAad(id), allowed)
             }
-            require(currentTotal + written <= MAX_TOTAL_ATTACHMENT_BYTES) {
-                "Достигнут общий лимит вложений 100 МБ"
-            }
+            require(currentTotal + written <= MAX_TOTAL_ATTACHMENT_BYTES) { "Достигнут общий лимит вложений 100 МБ" }
             writableDatabase.execSQL(
                 "INSERT INTO attachments(id,entry_id,file_name,mime_type,byte_size) VALUES(?,?,?,?,?)",
                 arrayOf<Any>(id, entryId, encrypt(cleanName), encrypt(cleanMime), written)

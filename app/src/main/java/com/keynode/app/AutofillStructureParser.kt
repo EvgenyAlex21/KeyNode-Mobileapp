@@ -59,26 +59,19 @@ internal object AutofillStructureParser {
         }
 
         val passwordFields = candidates.filter { it.isPassword }.distinctBy { it.id }
-        if (passwordFields.isEmpty()) return null
-        // Prefer focused password field; otherwise the last password-like field on the page.
-        val password = passwordFields.firstOrNull { it.focused }
-            ?: if (passwordFields.size == 1) passwordFields.single()
-            else passwordFields.maxByOrNull { it.order }
-            ?: return null
+        // More than one password field commonly means registration/change-password UI.
+        if (passwordFields.size != 1) return null
+        val password = passwordFields.single()
 
         val textFields = candidates.filter { it.isText && !it.isPassword }.distinctBy { it.id }
         val username = textFields.firstOrNull { it.isUsername }
-            ?: textFields.filter { it.order < password.order }.maxByOrNull { it.order }
-            ?: textFields.firstOrNull { it.focused }
-            ?: textFields.lastOrNull()
+            ?: textFields.filter { it.order < password.order }.singleOrNull()
+            ?: textFields.filter { it.focused }.singleOrNull()
 
-        val rawDomain = when {
-            domains.isEmpty() -> null
-            domains.size == 1 -> domains.first()
-            else -> domains.last() // browser pages may expose multiple; prefer the deepest
-        }
+        if (domains.size > 1) return null
+        val rawDomain = domains.singleOrNull()
         val domain = rawDomain?.let { CredentialMatcher.hostOf(it) }
-        // If a web domain was present but could not be normalized, still allow package matching.
+        if (rawDomain != null && domain == null) return null
         return AutofillFormFields(
             packageName = packageName,
             webDomain = domain,

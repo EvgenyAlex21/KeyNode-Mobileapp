@@ -216,8 +216,10 @@ object ProfileKeyProtection {
     /** Create an auth-per-use cipher for first-time biometric enrollment. */
     fun prepareBiometricEncrypt(context: Context, profile: String): Cipher {
         val key = createOrGetBiometricKey(profile, replace = !hasBiometricWrap(context, profile))
-        // AAD is deliberately applied only after BiometricPrompt authenticates this cipher.
-        return Cipher.getInstance(CIPHER).apply { init(Cipher.ENCRYPT_MODE, key) }
+        return Cipher.getInstance(CIPHER).apply {
+            init(Cipher.ENCRYPT_MODE, key)
+            updateAAD(aad(profile, "biometric"))
+        }
     }
 
     /** Create an auth-per-use decryption cipher to pass to BiometricPrompt.CryptoObject. */
@@ -231,14 +233,14 @@ object ProfileKeyProtection {
         val key = getBiometricKey(profile)
         return Cipher.getInstance(CIPHER).apply {
             init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
-            // AAD is applied after successful BiometricPrompt authentication.
+            updateAAD(aad(profile, "biometric"))
+            // Ciphertext is supplied to finishBiometricDecrypt after CryptoObject succeeds.
             cachedBiometricCiphertext.put(profile, ciphertext)?.fill(0)
         }
     }
 
     /** Persist an encryption wrapper after the user authenticated the CryptoObject cipher. */
     fun finishBiometricEncrypt(context: Context, profile: String, authenticatedCipher: Cipher, dataKey: ByteArray) {
-        authenticatedCipher.updateAAD(aad(profile, "biometric"))
         val encrypted = authenticatedCipher.iv + authenticatedCipher.doFinal(dataKey)
         try {
             val p = prefix(profile)
@@ -254,7 +256,6 @@ object ProfileKeyProtection {
     fun finishBiometricDecrypt(profile: String, authenticatedCipher: Cipher): ByteArray {
         val ciphertext = cachedBiometricCiphertext.remove(profile) ?: error("Biometric operation expired")
         try {
-            authenticatedCipher.updateAAD(aad(profile, "biometric"))
             val dataKey = authenticatedCipher.doFinal(ciphertext)
             if (dataKey.size != 32) {
                 dataKey.fill(0)
@@ -277,34 +278,6 @@ object ProfileKeyProtection {
 
     /** Called when biometric enrollment invalidated the key; user must fall back to PIN. */
     fun clearInvalidBiometric(context: Context, profile: String) = removeBiometric(context, profile)
-
-    /** Permanently remove all Keystore and preference material for a profile. */
-    fun wipeProfile(context: Context, profile: String) {
-        val normalized = ProfileAuth.normalizeProfile(profile)
-        val p = prefix(normalized)
-        val editor = prefs(context).edit()
-        listOf(
-            "vault_pin_wrap", "vault_pin_iterations",
-            "vault_recovery_wrap", "vault_recovery_iterations",
-            "vault_bio_wrap", "biometric",
-            "recovery_salt", "recovery_hash", "recovery_iterations"
-        ).forEach { editor.remove(p + it) }
-        // Also remove any other keys for this token prefix
-        prefs(context).all.keys.filter { it.startsWith(p) }.forEach { editor.remove(it) }
-        editor.commit()
-        removeBiometric(context, normalized)
-        runCatching {
-            val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-            listOf(
-                "KeyNodeVault_${Vault.profileToken(normalized)}",
-                "KeyNodeSeal_${Vault.profileToken(normalized)}",
-                bioAlias(normalized)
-            ).forEach { alias ->
-                if (store.containsAlias(alias)) store.deleteEntry(alias)
-            }
-        }
-        cancelPendingBiometric(normalized)
-    }
 
     /** A non-exportable device seal prevents offline PIN guessing from copied app files. */
     private fun sealForDevice(context: Context, profile: String, purpose: String, bytes: ByteArray): ByteArray {
@@ -377,10 +350,17 @@ object ProfileKeyProtection {
         if (Build.VERSION.SDK_INT >= 28) {
             try {
                 return generate(useStrongBox = true)
-            } catch (_: Exception) {
-                // StrongBox support/biometric policy varies by device. Remove any partial alias
-                // and retry with the standard Android Keystore (TEE/software-backed as provided).
-                runCatching { KeyStore.getInstance(KEYSTORE).apply { load(null); deleteEntry(alias) } }
+            } catch (failure: Exception) {
+                var cause: Throwable? = failure
+                var strongBoxUnavailable = false
+                while (cause != null) {
+                    if (cause.javaClass.name == "android.security.keystore.StrongBoxUnavailableException") {
+                        strongBoxUnavailable = true
+                        break
+                    }
+                    cause = cause.cause
+                }
+                if (!strongBoxUnavailable) throw failure
             }
         }
         return generate(useStrongBox = false)
