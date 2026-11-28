@@ -17,7 +17,9 @@ object CredentialMatcher {
         }
 
         if (!targetPackage.isNullOrBlank()) {
-            val packageId = saved.removePrefix("package:").trim()
+            val packageId = if (saved.startsWith("package:", ignoreCase = true)) {
+                saved.substringAfter(':').trim()
+            } else saved
             return PACKAGE_PATTERN.matches(packageId) &&
                 packageId.equals(targetPackage.trim(), ignoreCase = false)
         }

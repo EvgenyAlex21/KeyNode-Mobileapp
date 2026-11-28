@@ -21,6 +21,7 @@ class CredentialMatcherTest {
 
     @Test fun packageMatchIsExact() {
         assertTrue(CredentialMatcher.matches("package:com.example.app", null, "com.example.app"))
+        assertTrue(CredentialMatcher.matches("PACKAGE:com.example.app", null, "com.example.app"))
         assertTrue(CredentialMatcher.matches("com.example.app", null, "com.example.app"))
         assertFalse(CredentialMatcher.matches("com.example.app.debug", null, "com.example.app"))
         assertFalse(CredentialMatcher.matches("com.example.app", null, "com.example"))

@@ -38,10 +38,12 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -56,6 +58,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import android.graphics.Bitmap
+import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.ByteArrayOutputStream
@@ -87,6 +91,7 @@ fun KeyNodeApp() {
     val prefs = remember { context.getSharedPreferences("keynode_profiles", Context.MODE_PRIVATE) }
     val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
 
     var profiles by remember { mutableStateOf(run {
         val existing = prefs.getStringSet("profiles", emptySet())?.toSet().orEmpty()
@@ -129,6 +134,7 @@ fun KeyNodeApp() {
     var biometricAttempted by remember { mutableStateOf(false) }
     var biometricAvailable by remember { mutableStateOf(false) }
     var entries by remember { mutableStateOf(emptyList<Entry>()) }
+    var faviconRevision by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<Entry?>(null) }
     var selected by remember { mutableStateOf<Entry?>(null) }
@@ -474,6 +480,7 @@ fun KeyNodeApp() {
                 )
                 page == Page.DETAIL && selected != null -> EntryDetail(
                     entry = selected!!,
+                    iconRevision = faviconRevision,
                     onBack = { page = Page.VAULT; selected = null },
                     onEdit = { editing = selected; showEntryDialog = true },
                     onDelete = {
@@ -491,6 +498,7 @@ fun KeyNodeApp() {
                 )
                 else -> VaultContent(
                     entries = entries,
+                    iconRevision = faviconRevision,
                     search = search,
                     onSearch = { search = it },
                     onSettings = { page = Page.SETTINGS },
@@ -508,6 +516,13 @@ fun KeyNodeApp() {
                             entries = currentVault?.list().orEmpty()
                             showEntryDialog = false
                             editing = null
+                            // Fetch a website favicon only after an explicit save action.
+                            coroutineScope.launch {
+                                val fetched = runCatching {
+                                    FaviconStore.fetchAfterSave(context, entry.site)
+                                }.getOrDefault(false)
+                                if (fetched) faviconRevision++
+                            }
                         }.onFailure { notice = it.message ?: "Не удалось сохранить запись" }
                     },
                     onDismiss = { showEntryDialog = false; editing = null }
@@ -721,7 +736,7 @@ private fun SecureField(label: String, value: String, onValue: (String) -> Unit,
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VaultContent(
-    entries: List<Entry>, search: String, onSearch: (String) -> Unit,
+    entries: List<Entry>, iconRevision: Int, search: String, onSearch: (String) -> Unit,
     onSettings: () -> Unit, onLock: () -> Unit, onAdd: () -> Unit, onOpen: (Entry) -> Unit
 ) {
     Scaffold(
@@ -759,9 +774,7 @@ private fun VaultContent(
                     items(filtered, key = { it.id }) { entry ->
                         Card(Modifier.fillMaxWidth().clickable { onOpen(entry) }, shape = RoundedCornerShape(19.dp)) {
                             Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(46.dp).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
-                                    Text(entry.title.take(1).uppercase(), fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                                }
+                                EntryIcon(entry, Modifier.size(46.dp), iconRevision)
                                 Column(Modifier.weight(1f).padding(start = 13.dp)) {
                                     Text(entry.title, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                                     Text(entry.username, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -778,7 +791,35 @@ private fun VaultContent(
 }
 
 @Composable
-private fun EntryDetail(entry: Entry, onBack: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit, onCopy: (String) -> Unit) {
+private fun EntryIcon(entry: Entry, modifier: Modifier = Modifier, iconRevision: Int = 0) {
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(initialValue = null, entry.site, iconRevision) {
+        value = FaviconStore.loadCachedOrPackage(context, entry.site)
+    }
+    Box(
+        modifier = modifier.clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer),
+        contentAlignment = Alignment.Center
+    ) {
+        val iconBitmap = bitmap
+        if (iconBitmap != null) {
+            Image(
+                bitmap = iconBitmap.asImageBitmap(),
+                contentDescription = "Иконка ${entry.title}",
+                modifier = Modifier.fillMaxSize().padding(5.dp)
+            )
+        } else {
+            Text(
+                entry.title.trim().take(1).uppercase().ifBlank { "?" },
+                fontWeight = FontWeight.Bold,
+                fontSize = 20.sp,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+        }
+    }
+}
+
+@Composable
+private fun EntryDetail(entry: Entry, iconRevision: Int, onBack: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit, onCopy: (String) -> Unit) {
     var showPassword by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -789,7 +830,10 @@ private fun EntryDetail(entry: Entry, onBack: () -> Unit, onEdit: () -> Unit, on
             IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, "Удалить") }
         }
         Spacer(Modifier.height(18.dp))
-        Text(entry.title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            EntryIcon(entry, Modifier.size(58.dp), iconRevision)
+            Text(entry.title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        }
         Spacer(Modifier.height(16.dp))
         DetailField("Сайт / приложение", entry.site, onCopy)
         DetailField("Логин", entry.username, onCopy)
@@ -903,7 +947,7 @@ private fun EntryEditorDialog(old: Entry?, onSave: (Entry) -> Unit, onDismiss: (
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(), label = { Text("Название") }, singleLine = true)
-                OutlinedTextField(site, { site = it }, Modifier.fillMaxWidth(), label = { Text("URL или пакет приложения") }, singleLine = true)
+                OutlinedTextField(site, { site = it }, Modifier.fillMaxWidth(), label = { Text("URL сайта или package:com.example.app") }, singleLine = true)
                 OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("Логин") }, singleLine = true)
                 OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, singleLine = true, visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(), trailingIcon = { IconButton(onClick = { visible = !visible }) { Icon(if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Показать пароль") } })
                 OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text("Заметка (необязательно)") }, minLines = 2)
