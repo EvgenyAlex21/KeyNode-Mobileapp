@@ -5,26 +5,229 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Base64
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.PBEKeySpec
-import android.util.Base64
 
-class Vault(context: Context) : SQLiteOpenHelper(context,"keynode.db",null,1) {
- override fun onCreate(db: SQLiteDatabase) { db.execSQL("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT,site TEXT,username TEXT,password TEXT,note TEXT)") }
- override fun onUpgrade(db: SQLiteDatabase,oldVersion:Int,newVersion:Int) {}
- fun list(): List<Entry> { val c=readableDatabase.rawQuery("SELECT id,title,site,username,password,note FROM entries ORDER BY title",null); val out=mutableListOf<Entry>(); while(c.moveToNext()) out.add(Entry(c.getLong(0),decrypt(c.getString(1)),decrypt(c.getString(2)),decrypt(c.getString(3)),decrypt(c.getString(4)),decrypt(c.getString(5)))); c.close(); return out }
- fun save(e:Entry) { val v= writableDatabase; if(e.id==0L) v.execSQL("INSERT INTO entries(title,site,username,password,note) VALUES(?,?,?,?,?)",arrayOf(enc(e.title),enc(e.site),enc(e.username),enc(e.password),enc(e.note))) else v.execSQL("UPDATE entries SET title=?,site=?,username=?,password=?,note=? WHERE id=?",arrayOf(enc(e.title),enc(e.site),enc(e.username),enc(e.password),enc(e.note),e.id)) }
- fun delete(id:Long) { writableDatabase.delete("entries","id=?",arrayOf(id.toString())) }
- private fun enc(s:String):String= encrypt(s)
- private fun encrypt(s:String):String { val c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE,key()); val bytes=c.iv+c.doFinal(s.toByteArray()); return Base64.encodeToString(bytes,Base64.NO_WRAP) }
- private fun decrypt(s:String):String=try { val b=Base64.decode(s,Base64.NO_WRAP); val c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE,key(),GCMParameterSpec(128,b.copyOfRange(0,12))); String(c.doFinal(b.copyOfRange(12,b.size))) }catch(_:Exception){""}
- private fun key():SecretKey { val ks=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}; if(!ks.containsAlias("KeyNodeVault")){val kg=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore"); kg.init(KeyGenParameterSpec.Builder("KeyNodeVault",KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setRandomizedEncryptionRequired(true).build()); kg.generateKey() }; return ks.getKey("KeyNodeVault",null) as SecretKey }
- companion object { fun hashPin(pin:String,salt:String):String { val spec=PBEKeySpec(pin.toCharArray(),Base64.decode(salt,Base64.NO_WRAP),210000,256); val key=SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec); return Base64.encodeToString(key.encoded,Base64.NO_WRAP) } }
+/** Per-profile encrypted local store. The database filename and Keystore alias are
+ * derived from the normalized profile id; profile names never enter SQL identifiers. */
+class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
+    context.applicationContext,
+    "vault_${profileToken(profileId)}.db",
+    null,
+    DATABASE_VERSION
+), VaultRepository {
+    private val appContext = context.applicationContext
+    private val profileId = ProfileAuth.normalizeProfile(profileId)
+    private val keyAlias = "KeyNodeVault_${profileToken(this.profileId)}"
+
+    init { migrateLegacySingleProfileIfNeeded() }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.setForeignKeyConstraintsEnabled(true)
+        db.execSQL("PRAGMA secure_delete=ON")
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE entries(" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                "title TEXT NOT NULL," +
+                "site TEXT NOT NULL," +
+                "username TEXT NOT NULL," +
+                "password TEXT NOT NULL," +
+                "note TEXT NOT NULL DEFAULT ''" +
+                ")"
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Schema changes must be introduced as explicit, data-preserving migrations.
+    }
+
+    override fun list(): List<Entry> {
+        val result = mutableListOf<Entry>()
+        readableDatabase.rawQuery(
+            "SELECT id,title,site,username,password,note FROM entries ORDER BY title COLLATE NOCASE",
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result += Entry(
+                    id = cursor.getLong(0),
+                    title = decrypt(cursor.getString(1)),
+                    site = decrypt(cursor.getString(2)),
+                    username = decrypt(cursor.getString(3)),
+                    password = decrypt(cursor.getString(4)),
+                    note = decrypt(cursor.getString(5))
+                )
+            }
+        }
+        // Stored values are ciphertext; sort only after decrypting the labels.
+        return result.sortedBy { it.title.lowercase() }
+    }
+
+    override fun save(entry: Entry) {
+        val values = arrayOf(
+            encrypt(entry.title), encrypt(entry.site), encrypt(entry.username),
+            encrypt(entry.password), encrypt(entry.note)
+        )
+        val db = writableDatabase
+        if (entry.id == 0L) {
+            db.execSQL(
+                "INSERT INTO entries(title,site,username,password,note) VALUES(?,?,?,?,?)",
+                values
+            )
+        } else {
+            db.execSQL(
+                "UPDATE entries SET title=?,site=?,username=?,password=?,note=? WHERE id=?",
+                arrayOf<Any>(values[0], values[1], values[2], values[3], values[4], entry.id)
+            )
+        }
+    }
+
+    override fun delete(id: Long) {
+        writableDatabase.delete("entries", "id=?", arrayOf(id.toString()))
+    }
+
+    override fun replaceAll(entries: List<Entry>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("entries", null, null)
+            entries.forEach { entry ->
+                db.execSQL(
+                    "INSERT INTO entries(title,site,username,password,note) VALUES(?,?,?,?,?)",
+                    arrayOf(
+                        encrypt(entry.title), encrypt(entry.site), encrypt(entry.username),
+                        encrypt(entry.password), encrypt(entry.note)
+                    )
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Preserve data created by the first single-profile prototype when upgrading. */
+    private fun migrateLegacySingleProfileIfNeeded() {
+        val legacyPrefs = appContext.getSharedPreferences("kn", Context.MODE_PRIVATE)
+        val oldUser = ProfileAuth.normalizeProfile(legacyPrefs.getString("user", "") ?: "")
+        val legacyFile = appContext.getDatabasePath("keynode.db")
+        if (oldUser.isBlank() || oldUser != profileId || !legacyFile.exists()) return
+        val migrationPrefs = appContext.getSharedPreferences("keynode_profiles", Context.MODE_PRIVATE)
+        val marker = "legacy_migrated_${profileToken(profileId)}"
+        if (migrationPrefs.getBoolean(marker, false)) return
+
+        val oldKey = legacyKey() ?: throw IllegalStateException("Старый ключ не найден: миграция прежнего хранилища невозможна")
+        val db = SQLiteDatabase.openDatabase(legacyFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+        try {
+            val imported = mutableListOf<Entry>()
+            db.rawQuery("SELECT id,title,site,username,password,note FROM entries ORDER BY id", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    imported += Entry(
+                        title = decryptLegacy(cursor.getString(1), oldKey),
+                        site = decryptLegacy(cursor.getString(2), oldKey),
+                        username = decryptLegacy(cursor.getString(3), oldKey),
+                        password = decryptLegacy(cursor.getString(4), oldKey),
+                        note = decryptLegacy(cursor.getString(5), oldKey)
+                    )
+                }
+            }
+            replaceAll(imported)
+            migrationPrefs.edit().putBoolean(marker, true).apply()
+        } finally {
+            db.close()
+        }
+    }
+
+    private fun legacyKey(): SecretKey? {
+        val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        return store.getKey("KeyNodeVault", null) as? SecretKey
+    }
+
+    private fun decryptLegacy(encoded: String, key: SecretKey): String {
+        val bytes = Base64.decode(encoded, Base64.NO_WRAP)
+        require(bytes.size > 12) { "Старая запись повреждена" }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, bytes.copyOfRange(0, 12)))
+        return cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
+    }
+
+    private fun encrypt(plainText: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val encrypted = cipher.iv + cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(encrypted, Base64.NO_WRAP)
+    }
+
+    private fun decrypt(encoded: String): String {
+        try {
+            val encrypted = Base64.decode(encoded, Base64.NO_WRAP)
+            require(encrypted.size > GCM_IV_BYTES) { "Encrypted field is truncated" }
+            val iv = encrypted.copyOfRange(0, GCM_IV_BYTES)
+            val payload = encrypted.copyOfRange(GCM_IV_BYTES, encrypted.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            return cipher.doFinal(payload).toString(Charsets.UTF_8)
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "Не удалось расшифровать хранилище. Возможно, ключ устройства был сброшен или данные повреждены.",
+                e
+            )
+        }
+    }
+
+    private fun getOrCreateKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        (keyStore.getKey(keyAlias, null) as? SecretKey)?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                keyAlias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+        )
+        return generator.generateKey()
+    }
+
+    companion object {
+        private const val DATABASE_VERSION = 2
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val GCM_IV_BYTES = 12
+        private const val GCM_TAG_BITS = 128
+
+        internal fun profileToken(profileId: String): String = MessageDigest
+            .getInstance("SHA-256")
+            .digest(profileId.trim().lowercase().toByteArray(Charsets.UTF_8))
+            .take(16)
+            .joinToString("") { "%02x".format(it) }
+    }
 }
-data class Entry(val id:Long=0,val title:String,val site:String,val username:String,val password:String,val note:String="")
+
+interface VaultRepository {
+    fun list(): List<Entry>
+    fun save(entry: Entry)
+    fun delete(id: Long)
+    fun replaceAll(entries: List<Entry>)
+}
+
+data class Entry(
+    val id: Long = 0,
+    val title: String,
+    val site: String,
+    val username: String,
+    val password: String,
+    val note: String = ""
+)

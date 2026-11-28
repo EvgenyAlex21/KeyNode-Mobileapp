@@ -1,31 +1,107 @@
-# KeyNode (Android source project)
+# KeyNode — Android password vault
 
-Russian-language Android password-manager project scaffold, minimum Android 8 (API 26), Kotlin + Jetpack Compose + Material 3.
+**Версия исходников:** 1.2.0 (development build)  
+**Минимальная ОС:** Android 8.0 / API 26  
+**UI:** Kotlin + Jetpack Compose + Material 3  
+**Локальное хранилище:** SQLite + AES-256-GCM + Android Keystore
 
-## Included in this project
-- Compose UI for initial registration/login, vault listing/search, add/edit/delete records, theme toggle, lock/logout.
-- SQLite local vault database; stored fields encrypted using AES-GCM with an AES key generated in Android Keystore.
-- PIN hash derivation via PBKDF2-HMAC-SHA256 (210,000 iterations), plus recovery hash.
-- Screenshot protection (`FLAG_SECURE`), backup disabled.
-- BiometricPrompt login entry point (prototype; not cryptographically bound to the vault key).
-- AutofillService registration (placeholder: does not yet fill or save credentials).
+> Это развиваемый проект, а не прошедший независимый аудит релиз менеджера паролей. Не помещайте сюда единственные копии критически важных секретов до завершения проверки на реальных устройствах и аудита модели защиты.
 
-## Important limitations / security status
-This is a **development prototype**, not an audited password manager and not ready for real secrets. The registration UI currently needs review/refinement; recovery, biometric unlock, lockout enforcement and key lifecycle must be audited and tested before production. The biometric flow in this prototype is not integrated into a crypto-bound key authorization. The AutofillService is registered but is intentionally a placeholder. Excel import/export, favicon lookup, settings for inactivity timeout, password change, encrypted export, root warning, and full automated tests are not implemented. CSV/Excel should not be treated as encrypted backups.
+## Что реализовано в этой версии
 
-## Build
-1. Install Android Studio (current stable), Android SDK platform 35, JDK 17 and Android Gradle Plugin support.
-2. Open the `KeyNode` folder in Android Studio.
-3. Allow Gradle sync; then Build > Build APK(s).
-4. APK is normally available under `app/build/outputs/apk/debug/`.
+- Создание нескольких независимых локальных профилей.
+- PIN из 4–8 цифр, PBKDF2-HMAC-SHA256 (310 000 итераций), отдельные случайные соли для PIN и секрета восстановления.
+- Три неверных PIN-попытки включают сохраняемую блокировку на 60 минут. Восстановление проверяет секретный код и переводит пользователя на экран задания нового PIN.
+- Биометрический запрос при повторном входе, если включён и поддерживается устройством; при ошибке/отмене доступен PIN.
+- Изоляция профилей: отдельный файл SQLite и отдельный alias AES-ключа Android Keystore на каждый профиль.
+- Шифрование каждого поля записи AES-256-GCM; записи в SQLite не хранятся как открытый текст.
+- CRUD для записей: название, URL/пакет, логин, пароль, заметка; поиск по названию, URL и логину.
+- Запрет скриншотов и снимка приложения в списке недавних задач через `FLAG_SECURE`; Android backup отключён.
+- Эвристическое предупреждение о признаках root/test-keys при открытии хранилища (это не полноценная root-детекция и её можно обойти).
+- Тёмная тема и параметры автоблокировки по бездействию (1/5/10/15/30 минут) и при сворачивании.
+- Смена PIN и секрета восстановления с проверкой текущего PIN; скопированные из карточки значения очищаются из буфера обмена через 30 секунд, если буфер не был заменён другим приложением.
+- Импорт/экспорт `.xlsx`; импорт проверяет фиксированные заголовки, текстовый тип ячеек, обязательные поля, число строк и запрещает формулы. Все строки проверяются до транзакционной замены данных.
+- Переносимый файл `.kbx`: XLSX-книга внутри AES-256-GCM, ключ получен PBKDF2-HMAC-SHA256 (310 000 итераций), случайная соль 16 байт и nonce 12 байт. Пароль резервной копии — не менее 10 символов.
+- Миграция одного существовавшего профиля из раннего прототипа (если сохранены прежние `SharedPreferences`, `keynode.db` и alias `KeyNodeVault`). Старые записи читаются старым ключом и повторно шифруются ключом нового профиля.
+- Unit tests для round-trip XLSX, шифрования резервной копии, неверного пароля, валидации импорта и проверки/обновления legacy PBKDF2-verifier.
 
-No APK was built in this environment: Android SDK/Gradle build environment is not installed here.
+## Известные ограничения этой версии
 
-## Storage format
-SQLite database `keynode.db`, table `entries`: `id`, `title`, `site`, `username`, `password`, `note`. Stored values are ciphertext (AES-GCM). Database schema version is 1.
+Следующие пункты **не считаются готовыми**:
 
-## Architecture direction
-UI layer (Compose) -> `Vault` repository-like SQLite helper. For remote migration, replace Vault behind a repository interface and add API sync/migration strategy, versioned schema and encrypted export/import.
+1. **Autofill.** Служба зарегистрирована с правильными Android callback-сигнатурами, но намеренно возвращает пустой ответ и не сохраняет ввод. Передача пароля без отдельного защищённого round-trip (PIN/биометрия → одноразовый dataset) создала бы риск раскрытия секретов. Нельзя считать включение службы в настройках Android рабочим автозаполнением.
+2. **Биометрия и криптографическая привязка.** `BiometricPrompt` используется как UI-проверка перед открытием интерфейса. Доступ к ключу базы не привязан к `BiometricPrompt.CryptoObject` / authentication-bound Keystore key. Для production нужно внедрить схему обёртывания случайного master key PIN-derived ключом и биометрически защищённым ключом Keystore либо эквивалентную проверенную схему.
+3. **PIN и AES-ключ.** PIN-хеш проверяется перед доступом к UI, но сам AES-ключ записей защищён Android Keystore, а не выводится из PIN. Это уменьшает зависимость шифрования от слабого PIN, но не заменяет привязку ключа к успешной аутентификации.
+4. **Предложение сохранить пароль во всплывающем окне** из других приложений/браузеров ещё не реализовано.
+5. **Favicon/иконки приложений** ещё не загружаются автоматически. В списке применяется надёжный fallback по первой букве. Сетевые запросы к favicon в текущей версии не выполняются.
+6. Эвристическое предупреждение о root реализовано, но не является гарантированной детекцией. Не реализованы автоматический генератор паролей и проверка компрометации паролей.
+7. Не проводились тесты на физических устройствах, Android Emulator, разных OEM-биометриях, Android 8–latest, и полный release build не выполнен в среде разработки.
+8. Для профиля из раннего прототипа PIN-verifier проверяется с прежними 210 000 итерациями и затем повышается до текущей конфигурации. Старый recovery verifier также читается с исходной солью; после успешного входа рекомендуется обновить его через **Настройки → Сменить секретный код**.
 
-## Logo
-`logo-reference.jpg` is the supplied logo source. It is retained as a reference asset; production launcher/adaptive icons need a separate cropped transparent vector/raster asset.
+## Сборка
+
+### Требования
+
+- Android Studio с поддержкой Android Gradle Plugin 8.13.2.
+- JDK 17.
+- Android SDK Platform 36 и Build Tools, соответствующие установленному Android Gradle Plugin.
+- Kotlin Gradle Plugin 2.3.20, Gradle 8.14.8 (зафиксированные версии; distribution SHA-256 проверяется скриптом `gradlew`).
+
+### Открытие и сборка
+
+1. Распакуйте архив и откройте папку `KeyNode` в Android Studio.
+2. Установите Android SDK Platform 36 через SDK Manager.
+3. Выполните Gradle Sync.
+4. Для debug APK выберите **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
+5. APK обычно появляется в `app/build/outputs/apk/debug/app-debug.apk` (debug package id: `com.keynode.app.debug`).
+6. Для release используйте Build Variants → `release` и настройте собственный signing config. Не публикуйте неподписанный или неаудированный релиз.
+
+Скрипт `gradlew` загружает Gradle 8.14.8 с официального сервера и проверяет SHA-256 перед распаковкой. В этой среде нет Android SDK и сетевого доступа к Gradle distribution/Maven repositories; поэтому APK здесь не собран и Android-компиляция не подтверждена. Локальные unit/smoke проверки чистых Kotlin-модулей выполнены отдельно. Android Studio должна скачать необходимые Android SDK/AndroidX зависимости при синхронизации.
+
+## Архитектура и структура
+
+```text
+app/src/main/java/com/keynode/app/
+  MainActivity.kt          Compose UI, auth flow, screens, SAF import/export
+  Vault.kt                 local repository, SQLite, profile-specific Keystore key
+  ProfileAuth.kt           salts, PBKDF2, constant-time hash comparison
+  ExcelWorkbook.kt         strict OOXML XLSX reader/writer
+  EncryptedBackup.kt       portable KNBX/AES-GCM container
+  KeyNodeAutofillService.kt Android Autofill endpoint (currently intentionally no-fill)
+```
+
+Сейчас UI зависит от `Vault`, который реализует `VaultRepository`. Для перехода на удалённое хранилище нужно добавить реализацию этого интерфейса через API и явно определить offline/conflict/migration strategy; сетевой сервис в этой версии не реализован.
+
+## Формат Excel
+
+Используется `.xlsx` (Office Open XML), первый лист, фиксированная первая строка заголовков — строго в таком порядке:
+
+| № | Заголовок | Обязательный |
+|---:|---|---|
+| 1 | `Название` | Да |
+| 2 | `URL или пакет` | Да |
+| 3 | `Логин` | Да |
+| 4 | `Пароль` | Да |
+| 5 | `Заметка` | Нет |
+
+Импорт поддерживает текстовые ячейки (`inlineStr`, `sharedStrings`, `str`), отклоняет числовые/формульные ячейки, лишние столбцы и строки без обязательных значений. Лимит — 5 000 записей, 32 767 символов на ячейку и 20 MiB распакованных частей книги. В случае ошибки сообщается строка/ячейка, если её можно определить. Импорт заменяет текущие записи только после полной валидации и выполняется в SQLite transaction.
+
+Открытый `.xlsx` не шифруется самим ExcelWorkbook. Для зашифрованной переносимой копии используйте `.kbx`; пароль `.kbx` не хранится в приложении и должен быть запомнен отдельно. Потеря пароля резервной копии означает невозможность расшифровки. Поскольку хранение сейчас локальное и Android backup отключён, удаление приложения/очистка данных может удалить локальные записи и Keystore-ключи: регулярно сохраняйте проверенную копию `.kbx` вне устройства.
+
+## Проверки
+
+Добавлены unit tests:
+
+- XLSX round-trip (русский текст, спецсимволы, многострочная заметка);
+- отклонение изменённых заголовков;
+- отклонение числовых ячеек;
+- KBX encryption/decryption и отказ при неверном пароле;
+- PBKDF2 verifier для старого формата (210 000 итераций) и текущего формата.
+
+Запуск при наличии Gradle/SDK:
+
+```bash
+gradle :app:testDebugUnitTest
+```
+
+Перед реальным использованием дополнительно проверьте на устройстве: регистрацию нескольких профилей; повторный вход по PIN/биометрии; отмену биометрии; три неверных PIN и блокировку после перезапуска; recovery и смену PIN; автоблокировку; миграцию старого профиля; экспорт/импорт .xlsx и .kbx; повреждённые/подменённые файлы; удаление/переустановку приложения; работу на Android 8 и актуальном Android.

@@ -1,1 +1,4 @@
-<resources><string name="app_name">KeyNode</string><string name="autofill_service_label">KeyNode Autofill</string></resources>
+<resources>
+    <string name="app_name">KeyNode</string>
+    <string name="autofill_service_description">KeyNode. Автозаполнение пока находится в разработке и не выдаёт пароли.</string>
+</resources>

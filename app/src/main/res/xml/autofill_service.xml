@@ -1,1 +1,3 @@
-<autofill-service xmlns:android="http://schemas.android.com/apk/res/android" android:settingsActivity="com.keynode.app.MainActivity" />
+<autofill-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="com.keynode.app.MainActivity"
+    android:description="@string/autofill_service_description" />
