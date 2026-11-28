@@ -148,14 +148,19 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
                 put("folder_id", folderId)
                 put("collection_id", collectionId)
             }
-            db.insertOrThrow("entries", null, values)
+            db.insertOrThrow("entries", null, values).also { refreshAutofillIndex() }
         } else {
             db.execSQL(
                 "UPDATE entries SET title=?,site=?,username=?,password=?,note=?,totp_secret=?,entry_type=?,folder_id=?,collection_id=? WHERE id=?",
                 arrayOf<Any>(title, site, username, password, note, totpSecret, entry.type.name, folderId, collectionId, entry.id)
             )
-            entry.id
+            entry.id.also { refreshAutofillIndex() }
         }
+    }
+
+    internal fun refreshAutofillIndex() {
+        if (cleared || masterKeyMaterial == null) return
+        runCatching { AutofillIndexStore.replace(appContext, profileId, list()) }
     }
 
     fun listGroups(kind: GroupKind): List<VaultGroup> {
@@ -208,6 +213,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         }
         writableDatabase.delete("entries", "id=?", arrayOf(id.toString()))
         attachmentIds.forEach(::deleteAttachmentFile)
+        refreshAutofillIndex()
     }
 
     fun deleteEntries(ids: Set<Long>) {
@@ -229,6 +235,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
             db.endTransaction()
         }
         attachmentIds.forEach(::deleteAttachmentFile)
+        refreshAutofillIndex()
     }
 
     fun appendImported(importedEntries: List<Entry>): Pair<Int, Int> {
@@ -261,6 +268,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         } finally {
             db.endTransaction()
         }
+        refreshAutofillIndex()
         return inserted to duplicates
     }
 
@@ -301,6 +309,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         existingAttachmentIds.forEach(::deleteAttachmentFile)
+        refreshAutofillIndex()
     }
 
     private fun resolveGroupIdInTransaction(db: SQLiteDatabase, kind: GroupKind, id: String, name: String): String {
@@ -738,6 +747,7 @@ object VaultSession {
     @Synchronized fun set(profile: String, vault: Vault) {
         activeProfileId = ProfileAuth.normalizeProfile(profile)
         activeVault = vault
+        vault.refreshAutofillIndex()
     }
 
     @Synchronized fun clear() {

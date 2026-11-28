@@ -16,13 +16,13 @@ import android.widget.TextView
 import android.widget.Toast
 import android.app.AlertDialog
 import android.service.autofill.Dataset
-import android.service.autofill.FillResponse
 import android.widget.RemoteViews
 import androidx.fragment.app.FragmentActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.whenResumed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -38,10 +38,12 @@ class AutofillAuthActivity : FragmentActivity() {
     private var checkingPin = false
     private lateinit var sourceFingerprint: String
     private var previouslyPinnedFingerprint: String? = null
+    private var selectedEntryId: Long? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        selectedEntryId = intent.getLongExtra(EXTRA_ENTRY_ID, -1L).takeIf { it > 0L }
 
         val structure = assistStructureFromIntent() ?: return cancel("Не удалось определить поля формы")
         fields = AutofillStructureParser.parse(structure) ?: return cancel("Форма не распознана как форма входа")
@@ -68,8 +70,24 @@ class AutofillAuthActivity : FragmentActivity() {
         val biometricEnabled = profilePrefs.getBoolean(prefKey("biometric"), false) && ProfileKeyProtection.hasBiometricWrap(this, profile)
         val biometricAvailable = BiometricManager.from(this)
             .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
-        showOriginConfirmation {
-            if (biometricEnabled && biometricAvailable) startBiometricPrompt() else showPinDialog()
+        val authenticate: () -> Unit = {
+            // Authentication UI must be started only after this Activity is resumed; launching
+            // BiometricPrompt from onCreate can race window attachment on the first attempt.
+            lifecycleScope.launch {
+                lifecycle.whenResumed {
+                    if (!isFinishing) {
+                        if (biometricEnabled && biometricAvailable) startBiometricPrompt() else showPinDialog()
+                    }
+                }
+            }
+            Unit
+        }
+        // On first use, go directly from account selection to PIN/biometric authentication.
+        // A separate warning is reserved for an unexpected change to a previously trusted signer.
+        if (previouslyPinnedFingerprint != null && previouslyPinnedFingerprint != sourceFingerprint) {
+            showOriginConfirmation(authenticate)
+        } else {
+            authenticate()
         }
     }
 
@@ -78,31 +96,32 @@ class AutofillAuthActivity : FragmentActivity() {
         intent.getParcelableExtra(AutofillManager.EXTRA_ASSIST_STRUCTURE)
 
     private fun showOriginConfirmation(onConfirmed: () -> Unit) {
-        val source = fields.webDomain?.let { "домен $it" } ?: "приложение ${fields.packageName}"
+        val source = fields.webDomain?.let { "${tr("домен")} $it" } ?: "${tr("приложение")} ${fields.packageName}"
         val signerText = when {
             previouslyPinnedFingerprint == null ->
-                "Подпись приложения ещё не подтверждена. Если продолжите, текущая подпись будет сохранена для последующих проверок. "
+                tr("Подпись приложения ещё не подтверждена. Если продолжите, текущая подпись будет сохранена для последующих проверок. ")
             previouslyPinnedFingerprint == sourceFingerprint ->
-                "Подпись приложения совпадает с ранее подтверждённой. "
+                tr("Подпись приложения совпадает с ранее подтверждённой. ")
             else ->
-                "ВНИМАНИЕ: подпись приложения отличается от ранее подтверждённой. Это может быть легитимное обновление сертификата, но также может указывать на подмену приложения. "
+                tr("ВНИМАНИЕ: подпись приложения отличается от ранее подтверждённой. Это может быть легитимное обновление сертификата, но также может указывать на подмену приложения. ")
         }
         val originTrustText = if (fields.webDomain != null) {
-            "Связь между приложением и веб-доменом не проверена через Digital Asset Links. "
+            tr("Связь между приложением и веб-доменом не проверена через Digital Asset Links. ")
         } else {
-            "Для нативного приложения проверяются package ID и подпись установленного приложения. "
+            tr("Для нативного приложения проверяются package ID и подпись установленного приложения. ")
         }
-        val message = "Запрос пришёл от ${fields.packageName} для $source. $signerText" +
-            originTrustText +
-            "Проверьте название приложения, package ID и домен. Продолжайте только если доверяете этому источнику."
+        val message = "${tr("Запрос пришёл от")} ${fields.packageName} ${tr("для")} $source. $signerText" +
+            originTrustText + tr("Проверьте название приложения, package ID и домен. Продолжайте только если доверяете этому источнику.")
         AlertDialog.Builder(this)
-            .setTitle("Проверьте сайт или приложение")
+            .setTitle(tr("Проверьте сайт или приложение"))
             .setMessage(message)
-            .setPositiveButton("Я проверил, продолжить") { _, _ -> onConfirmed() }
-            .setNegativeButton("Не подставлять") { _, _ -> cancel() }
+            .setPositiveButton(tr("Я проверил, продолжить")) { _, _ -> onConfirmed() }
+            .setNegativeButton(tr("Не подставлять")) { _, _ -> cancel() }
             .setOnCancelListener { if (!isFinishing) cancel() }
             .show()
     }
+
+    private fun tr(source: String): String = AppLanguage.text(this, source)
 
     private fun startBiometricPrompt() {
         if (biometricStarted || isFinishing) return
@@ -118,10 +137,10 @@ class AutofillAuthActivity : FragmentActivity() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 super.onAuthenticationSucceeded(result)
                 val authenticatedCipher = result.cryptoObject?.cipher
-                if (authenticatedCipher == null) return cancel("Биометрическая операция не подтверждена")
+                if (authenticatedCipher == null) return cancel(tr("Биометрическая операция не подтверждена"))
                 runCatching { ProfileKeyProtection.finishBiometricDecrypt(profile, authenticatedCipher) }
                     .onSuccess { completeAuthentication(it) }
-                    .onFailure { cancel("Не удалось расшифровать ключ хранилища") }
+                    .onFailure { cancel(tr("Не удалось расшифровать ключ хранилища")) }
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -132,14 +151,14 @@ class AutofillAuthActivity : FragmentActivity() {
 
             override fun onAuthenticationFailed() {
                 super.onAuthenticationFailed()
-                Toast.makeText(this@AutofillAuthActivity, "Отпечаток не распознан", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@AutofillAuthActivity, tr("Отпечаток не распознан"), Toast.LENGTH_SHORT).show()
             }
         })
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Разблокировать KeyNode")
-            .setSubtitle("Биометрия разрешит расшифровку ключа хранилища")
+            .setTitle(tr("Разблокировать KeyNode"))
+            .setSubtitle(tr("Биометрия разрешит расшифровку ключа хранилища"))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("Использовать PIN")
+            .setNegativeButtonText(tr("Использовать PIN"))
             .build()
         prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
     }
@@ -149,11 +168,11 @@ class AutofillAuthActivity : FragmentActivity() {
         val input = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
             filters = arrayOf(android.text.InputFilter.LengthFilter(8))
-            hint = "PIN-код"
+            hint = tr("PIN-код")
             isSingleLine = true
         }
         val validationText = TextView(this).apply {
-            text = "Введите PIN-код"
+            text = tr("Введите PIN-код")
             textSize = 12f
             setTextColor(getColor(android.R.color.holo_red_dark))
             setPadding(0, (4 * resources.displayMetrics.density).toInt(), 0, 0)
@@ -171,24 +190,24 @@ class AutofillAuthActivity : FragmentActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val candidate = s?.toString().orEmpty()
                 val valid = candidate.length in 4..8 && candidate.all(Char::isDigit)
-                validationText.text = if (valid) "✓" else "PIN-код"
+                validationText.text = if (valid) "✓" else tr("PIN-код")
                 validationText.setTextColor(getColor(if (valid) android.R.color.holo_green_dark else android.R.color.holo_red_dark))
             }
             override fun afterTextChanged(s: Editable?) = Unit
         })
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Разблокировать KeyNode")
-            .setMessage("Подтвердите доступ к сохранённым учётным данным")
+            .setTitle(tr("Разблокировать KeyNode"))
+            .setMessage(tr("Подтвердите доступ к сохранённым учётным данным"))
             .setView(inputLayout)
-            .setPositiveButton("Разблокировать", null)
-            .setNegativeButton("Отмена") { _, _ -> cancel() }
+            .setPositiveButton(tr("Разблокировать"), null)
+            .setNegativeButton(tr("Отмена")) { _, _ -> cancel() }
             .create()
         pinDialog = dialog
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val pin = input.text?.toString().orEmpty()
                 if (pin.length !in 4..8 || pin.any { !it.isDigit() }) {
-                    validationText.text = "Введите PIN-код"
+                    validationText.text = tr("Введите PIN-код")
                     validationText.setTextColor(getColor(android.R.color.holo_red_dark))
                     input.requestFocus()
                     return@setOnClickListener
@@ -245,7 +264,7 @@ class AutofillAuthActivity : FragmentActivity() {
                         } else {
                             editor.apply()
                             input.text?.clear()
-                            input.error = "Неверный PIN. Осталось попыток: ${3 - failures}"
+                            input.error = tr("Неверный PIN. Осталось попыток: ${3 - failures}")
                         }
                     }
                 }
@@ -262,20 +281,29 @@ class AutofillAuthActivity : FragmentActivity() {
         try {
             val vault = Vault(this, profile, dataKey)
             dataKey.fill(0)
-            val allEntries = try { vault.list() } finally { vault.closeAndClear() }
+            val allEntries = try {
+                PendingAutofillSaveStore.flush(this, profile, vault)
+                vault.refreshAutofillIndex()
+                vault.list()
+            } finally { vault.closeAndClear() }
             profilePrefs.edit().putString(
                 prefKey("autofill_cert_${Vault.profileToken(fields.packageName)}"),
                 sourceFingerprint
             ).apply()
-            val matching = allEntries.filter { entry ->
-                entry.type == EntryType.LOGIN && entry.password.isNotEmpty() &&
-                    CredentialMatcher.matches(entry.site, fields.webDomain, fields.packageName.takeIf { fields.webDomain.isNullOrBlank() })
-            }
-            val response = buildFillResponse(matching)
-            if (matching.isEmpty()) {
-                Toast.makeText(this, "Для этого сайта или приложения запись не найдена. После ввода данных Android может предложить сохранить их.", Toast.LENGTH_LONG).show()
-            }
-            val result = Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response)
+            val selected = allEntries.firstOrNull { entry ->
+                entry.id == selectedEntryId && entry.type == EntryType.LOGIN && entry.password.isNotEmpty() &&
+                    CredentialMatcher.matches(
+                        entry.site,
+                        fields.webDomain,
+                        fields.packageName.takeIf { fields.webDomain.isNullOrBlank() }
+                    )
+            } ?: return cancel("Выбранная запись больше не подходит для этого сайта или приложения")
+
+            // This Activity authenticates a Dataset (not the whole FillResponse), so return
+            // exactly one fully populated Dataset. Android immediately fills the selected
+            // account instead of reopening the account chooser after PIN/biometric succeeds.
+            val dataset = buildFillDataset(selected)
+            val result = Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset)
             result.putExtras(Bundle.EMPTY)
             setResult(Activity.RESULT_OK, result)
             finish()
@@ -285,46 +313,25 @@ class AutofillAuthActivity : FragmentActivity() {
         }
     }
 
-    private fun buildFillResponse(entries: List<Entry>): FillResponse {
-        val response = FillResponse.Builder()
-        val passwordId = fields.passwordId
-        if (passwordId != null) {
-            val usernameId = fields.usernameId
-            val saveInfo = if (usernameId != null) {
-                android.service.autofill.SaveInfo.Builder(
-                    android.service.autofill.SaveInfo.SAVE_DATA_TYPE_USERNAME or android.service.autofill.SaveInfo.SAVE_DATA_TYPE_PASSWORD,
-                    arrayOf(usernameId, passwordId)
-                ).setDescription("Сохранить логин и пароль в KeyNode после подтверждения Android").build()
-            } else {
-                android.service.autofill.SaveInfo.Builder(
-                    android.service.autofill.SaveInfo.SAVE_DATA_TYPE_PASSWORD,
-                    arrayOf(passwordId)
-                ).setDescription("Сохранить пароль в KeyNode после подтверждения Android").build()
-            }
-            response.setSaveInfo(saveInfo)
+    private fun buildFillDataset(entry: Entry): Dataset {
+        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
+            val label = if (entry.username.isBlank()) entry.title else "${entry.title} · ${entry.username}"
+            setTextViewText(android.R.id.text1, label.take(100))
         }
-        entries.take(50).forEach { entry ->
-            if (entry.password.isEmpty()) return@forEach
-            val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-                val label = if (entry.username.isBlank()) entry.title else "${entry.title} · ${entry.username}"
-                setTextViewText(android.R.id.text1, label.take(100))
-            }
-            val dataset = Dataset.Builder(presentation)
-            fields.usernameId?.let { id ->
-                dataset.setValue(id, AutofillValue.forText(entry.username), presentation)
-            }
-            fields.passwordId?.let { id ->
-                dataset.setValue(id, AutofillValue.forText(entry.password), presentation)
-            }
-            response.addDataset(dataset.build())
+        val dataset = Dataset.Builder(presentation)
+        fields.usernameId?.let { id ->
+            dataset.setValue(id, AutofillValue.forText(entry.username), presentation)
         }
-        return response.build()
+        fields.passwordId?.let { id ->
+            dataset.setValue(id, AutofillValue.forText(entry.password), presentation)
+        }
+        return dataset.build()
     }
 
     private fun prefKey(key: String): String = "${Vault.profileToken(profile)}.$key"
 
     private fun cancel(message: String? = null) {
-        if (message != null && !isFinishing) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        if (message != null && !isFinishing) Toast.makeText(this, tr(message), Toast.LENGTH_LONG).show()
         setResult(Activity.RESULT_CANCELED, Intent().putExtras(Bundle.EMPTY))
         finish()
     }
@@ -333,5 +340,9 @@ class AutofillAuthActivity : FragmentActivity() {
         pinDialog?.dismiss()
         pinDialog = null
         super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_ENTRY_ID = "keynode.autofill.entry_id"
     }
 }

@@ -63,11 +63,13 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
+import androidx.compose.material3.Text as Material3Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
@@ -79,11 +81,18 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -106,6 +115,7 @@ import javax.crypto.Cipher
 
 class MainActivity : FragmentActivity() {
     internal var userInteractionListener: (() -> Unit)? = null
+    internal var activeBiometricPrompt: BiometricPrompt? = null
     private val pendingActivityResults = mutableMapOf<Int, (Int, Intent?) -> Unit>()
 
     internal fun launchDocumentActivity(
@@ -171,6 +181,7 @@ fun KeyNodeApp() {
     val clipboard = remember { context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager }
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
+    var appLanguage by remember { mutableStateOf(AppLanguage.load(context)) }
 
     var profiles by remember { mutableStateOf(prefs.getStringSet("profiles", emptySet())?.toSet().orEmpty()) }
     var authScreen by remember { mutableStateOf(if (profiles.isEmpty()) AuthScreen.REGISTER else AuthScreen.LOGIN) }
@@ -239,6 +250,7 @@ fun KeyNodeApp() {
     var lockedUntil by remember { mutableLongStateOf(0L) }
     var clockNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var activityResumed by remember { mutableStateOf(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    var vaultRefreshRevision by remember { mutableIntStateOf(0) }
     var lastInteractionAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var currentVault by remember { mutableStateOf<Vault?>(null) }
     var pendingRecoveryKey by remember { mutableStateOf<ByteArray?>(null) }
@@ -265,6 +277,9 @@ fun KeyNodeApp() {
         currentVault?.closeAndClear()
         val v = try { Vault(context, p, dataKey) } finally { dataKey.fill(0) }
         try {
+            runCatching { PendingAutofillSaveStore.flush(context, p, v) }
+                .onFailure { Log.e("KeyNodeAutofill", "Could not merge pending accepted Autofill saves", it) }
+            v.refreshAutofillIndex()
             entries = v.list()
         } catch (t: Throwable) {
             v.closeAndClear()
@@ -667,7 +682,10 @@ fun KeyNodeApp() {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> activityResumed = true
+                Lifecycle.Event.ON_RESUME -> {
+                    activityResumed = true
+                    vaultRefreshRevision++
+                }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> activityResumed = false
                 else -> Unit
             }
@@ -675,8 +693,37 @@ fun KeyNodeApp() {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    LaunchedEffect(vaultRefreshRevision, unlocked, profile) {
+        if (vaultRefreshRevision <= 0 || !unlocked || profile.isBlank()) return@LaunchedEffect
+        delay(300)
+        val vault = currentVault ?: return@LaunchedEffect
+        try {
+            val refreshed = withContext(Dispatchers.IO) {
+                PendingAutofillSaveStore.flush(context, profile, vault)
+                vault.refreshAutofillIndex()
+                val entryAndGroups = Triple(
+                    vault.list(),
+                    vault.listGroups(GroupKind.FOLDER),
+                    vault.listGroups(GroupKind.COLLECTION)
+                )
+                entryAndGroups to vault.listPasskeySummaries()
+            }
+            entries = refreshed.first.first
+            folders = refreshed.first.second
+            collections = refreshed.first.third
+            passkeys = refreshed.second
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (refreshError: Throwable) {
+            Log.w("KeyNodeAutofill", "Could not refresh vault after returning to foreground", refreshError)
+        }
+    }
     LaunchedEffect(authScreen, profile, biometricEnabled, biometricConfigured, biometricAvailable, biometricAttempted, unlocked, clockNow, lockedUntil, activityResumed) {
         if (activityResumed && authScreen == AuthScreen.LOGIN && !unlocked && profile.isNotBlank() && biometricEnabled && biometricConfigured && biometricAvailable && !biometricAttempted && clockNow >= lockedUntil) {
+            delay(350)
+            if (!activityResumed || !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                authScreen != AuthScreen.LOGIN || unlocked || biometricAttempted
+            ) return@LaunchedEffect
             biometricAttempted = true
             val cipher = runCatching { ProfileKeyProtection.prepareBiometricDecrypt(context, profile) }.getOrElse {
                 ProfileKeyProtection.clearInvalidBiometric(context, profile)
@@ -701,9 +748,7 @@ fun KeyNodeApp() {
                 },
                 onFallback = { promptError ->
                     ProfileKeyProtection.cancelPendingBiometric(profile)
-                    error = if (promptError.isNotBlank()) {
-                        "Биометрический вход не завершён. Войдите по PIN-коду.\n$promptError"
-                    } else "Биометрический вход отменён. Войдите по PIN-коду."
+                    error = promptError.ifBlank { "Биометрический вход отменен. Войдите по PIN-коду." }
                 }
             )
         }
@@ -980,7 +1025,7 @@ fun KeyNodeApp() {
                 activity.finish()
             } else {
                 lastBackPressAt = now
-                Toast.makeText(context, "Нажмите ещё раз, чтобы выйти из KeyNode", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, AppLanguage.text(context, "Нажмите ещё раз, чтобы выйти из KeyNode"), Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -1061,6 +1106,7 @@ fun KeyNodeApp() {
         labelLarge = Typography().labelLarge.copy(fontWeight = FontWeight.Medium)
     )
 
+    CompositionLocalProvider(LocalKeyNodeLanguage provides appLanguage) {
     MaterialTheme(colorScheme = palette, typography = appTypography) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             AnimatedContent(
@@ -1074,6 +1120,11 @@ fun KeyNodeApp() {
                 when {
                 !isUnlocked -> AuthContent(
                     screen = visibleAuthScreen,
+                    language = appLanguage,
+                    onLanguageChange = { selected ->
+                        appLanguage = selected
+                        prefs.edit().putString(AppLanguage.PREFERENCE_KEY, selected.code).apply()
+                    },
                     account = account, onAccount = { account = it; profile = findExistingProfile(it).orEmpty(); biometricAttempted = false; error = "" },
                     pin = pin, onPin = { pin = it.filter(Char::isDigit).take(8); error = "" },
                     repeatPin = repeatPin, onRepeatPin = { repeatPin = it.filter(Char::isDigit).take(8) },
@@ -1120,6 +1171,16 @@ fun KeyNodeApp() {
                     onShowRecovery = { authScreen = AuthScreen.RECOVERY; error = "" }
                 )
                 visiblePage == Page.SETTINGS -> SettingsContent(
+                    language = appLanguage,
+                    onLanguageChange = { selected ->
+                        appLanguage = selected
+                        prefs.edit().putString(AppLanguage.PREFERENCE_KEY, selected.code).apply()
+                    },
+                    onPrivacyPolicy = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(context.getString(R.string.privacy_policy_url))))
+                        }.onFailure { notice = "Не удалось открыть политику конфиденциальности" }
+                    },
                     dark = darkTheme,
                     onDark = { darkTheme = it; prefs.edit().putBoolean("global_dark", it).apply() },
                     autoLock = autoLockMinutes,
@@ -1552,6 +1613,7 @@ fun KeyNodeApp() {
                                         File(context.filesDir, "keynode/attachments/$token").deleteRecursively()
                                     }
                                     ProfileKeyProtection.wipeProfile(context, normalized)
+                                    runCatching { PendingAutofillSaveStore.removeProfile(context, normalized) }
                                     val editor = prefs.edit()
                                     val remaining = (prefs.getStringSet("profiles", emptySet()) ?: emptySet())
                                         .filter { ProfileAuth.normalizeProfile(it) != normalized }
@@ -1847,11 +1909,54 @@ fun KeyNodeApp() {
             }
         }
     }
+    }
+}
+
+@Composable
+private fun Text(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    fontSize: TextUnit = TextUnit.Unspecified,
+    fontStyle: FontStyle? = null,
+    fontWeight: FontWeight? = null,
+    fontFamily: FontFamily? = null,
+    letterSpacing: TextUnit = TextUnit.Unspecified,
+    textDecoration: TextDecoration? = null,
+    textAlign: TextAlign? = null,
+    lineHeight: TextUnit = TextUnit.Unspecified,
+    overflow: TextOverflow = TextOverflow.Clip,
+    softWrap: Boolean = true,
+    maxLines: Int = Int.MAX_VALUE,
+    minLines: Int = 1,
+    onTextLayout: (TextLayoutResult) -> Unit = {},
+    style: TextStyle = LocalTextStyle.current
+) {
+    Material3Text(
+        text = AppLanguage.translate(text, LocalKeyNodeLanguage.current),
+        modifier = modifier,
+        color = color,
+        fontSize = fontSize,
+        fontStyle = fontStyle,
+        fontWeight = fontWeight,
+        fontFamily = fontFamily,
+        letterSpacing = letterSpacing,
+        textDecoration = textDecoration,
+        textAlign = textAlign,
+        lineHeight = lineHeight,
+        overflow = overflow,
+        softWrap = softWrap,
+        maxLines = maxLines,
+        minLines = minLines,
+        onTextLayout = onTextLayout,
+        style = style
+    )
 }
 
 @Composable
 private fun AuthContent(
-    screen: AuthScreen, account: String, onAccount: (String) -> Unit,
+    screen: AuthScreen, language: KeyNodeLanguage, onLanguageChange: (KeyNodeLanguage) -> Unit,
+    account: String, onAccount: (String) -> Unit,
     pin: String, onPin: (String) -> Unit, repeatPin: String, onRepeatPin: (String) -> Unit,
     recovery: String, onRecovery: (String) -> Unit, newPin: String, onNewPin: (String) -> Unit,
     repeatNewPin: String, onRepeatNewPin: (String) -> Unit,
@@ -1863,6 +1968,7 @@ private fun AuthContent(
     showRecoveryInput: Boolean, onShowRecovery: () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    var showLanguageDialog by remember { mutableStateOf(false) }
     val accountInteraction = remember { MutableInteractionSource() }
     val accountFocused by accountInteraction.collectIsFocusedAsState()
     val accountValid = account.trim().length >= 3
@@ -1884,7 +1990,7 @@ private fun AuthContent(
         ) {
             Image(
                 painterResource(com.keynode.app.R.drawable.keynode_icon_foreground),
-                contentDescription = "Логотип KeyNode",
+                contentDescription = LocalizedText("Логотип KeyNode"),
                 modifier = Modifier.size(104.dp)
             )
         }
@@ -2020,7 +2126,93 @@ private fun AuthContent(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
         )
+        Spacer(Modifier.height(2.dp))
+        TextButton(
+            onClick = { showLanguageDialog = true },
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+        ) {
+            Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Сменить язык", fontWeight = FontWeight.SemiBold)
+        }
     }
+    if (showLanguageDialog) {
+        AlertDialog(
+            onDismissRequest = { showLanguageDialog = false },
+            shape = RoundedCornerShape(28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            icon = {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(52.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Language, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                    }
+                }
+            },
+            title = {
+                Text(
+                    "Язык приложения",
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Выберите язык интерфейса KeyNode.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    listOf(
+                        Triple(KeyNodeLanguage.RUSSIAN, "Русский", "Русский интерфейс"),
+                        Triple(KeyNodeLanguage.ENGLISH, "English", "English interface")
+                    ).forEach { (option, label, subtitle) ->
+                        val selected = language == option
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onLanguageChange(option)
+                                    showLanguageDialog = false
+                                },
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                                else MaterialTheme.colorScheme.outlineVariant
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(label, fontWeight = FontWeight.SemiBold, color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface)
+                                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f) else MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = {
+                                        onLanguageChange(option)
+                                        showLanguageDialog = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLanguageDialog = false }) { Text("Готово") }
+            }
+        )
+    }
+
 }
 
 @Composable
@@ -2091,7 +2283,7 @@ private fun VaultContent(
                 navigationIcon = {
                     if (selectedEntryIds.isNotEmpty()) {
                         IconButton(onClick = { selectedEntryIds = emptySet() }) {
-                            Icon(Icons.Default.ArrowBack, contentDescription = "Отменить выделение")
+                            Icon(Icons.Default.ArrowBack, contentDescription = LocalizedText("Отменить выделение"))
                         }
                     }
                 },
@@ -2108,7 +2300,7 @@ private fun VaultContent(
                 actions = {
                     if (selectedEntryIds.isNotEmpty()) {
                         IconButton(onClick = { showBulkDeleteDialog = true }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные записи", tint = scheme.error)
+                            Icon(Icons.Default.Delete, contentDescription = LocalizedText("Удалить выбранные записи"), tint = scheme.error)
                         }
                     } else {
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Настройки", tint = scheme.onSurfaceVariant) }
@@ -2334,7 +2526,7 @@ private fun VaultContent(
                                 }
                             }
                             if (isSelected) {
-                                Icon(Icons.Default.CheckCircle, contentDescription = "Выбрано", tint = scheme.primary, modifier = Modifier.size(24.dp))
+                                Icon(Icons.Default.CheckCircle, contentDescription = LocalizedText("Выбрано"), tint = scheme.primary, modifier = Modifier.size(24.dp))
                             } else {
                                 Icon(
                                     Icons.Default.ArrowBack,
@@ -2423,7 +2615,7 @@ private fun EntryIcon(entry: Entry, modifier: Modifier = Modifier, iconRevision:
         if (iconBitmap != null) {
             Image(
                 bitmap = iconBitmap.asImageBitmap(),
-                contentDescription = "Иконка ${entry.title}",
+                contentDescription = LocalizedText("Иконка ${entry.title}"),
                 modifier = Modifier.fillMaxSize().padding(5.dp)
             )
         } else {
@@ -2456,12 +2648,12 @@ private fun EntryDetail(
                 title = { Text("Данные записи", fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Назад")
+                        Icon(Icons.Default.ArrowBack, contentDescription = LocalizedText("Назад"))
                     }
                 },
                 actions = {
-                    IconButton(onClick = onEdit) { Icon(Icons.Default.Edit, contentDescription = "Редактировать") }
-                    IconButton(onClick = { showDeleteDialog = true }) { Icon(Icons.Default.Delete, contentDescription = "Удалить") }
+                    IconButton(onClick = onEdit) { Icon(Icons.Default.Edit, contentDescription = LocalizedText("Редактировать")) }
+                    IconButton(onClick = { showDeleteDialog = true }) { Icon(Icons.Default.Delete, contentDescription = LocalizedText("Удалить")) }
                 }
             )
         }
@@ -2527,7 +2719,7 @@ private fun EntryDetail(
                                 )
                                 if (entry.site.isNotBlank()) {
                                     IconButton(onClick = { onCopy(entry.site) }) {
-                                        Icon(Icons.Default.ContentCopy, contentDescription = "Копировать адрес")
+                                        Icon(Icons.Default.ContentCopy, contentDescription = LocalizedText("Копировать адрес"))
                                     }
                                 }
                             }
@@ -2557,10 +2749,10 @@ private fun EntryDetail(
                                     Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
                                 IconButton(onClick = { showPassword = !showPassword }) {
                                     Icon(if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                        contentDescription = if (showPassword) "Скрыть пароль" else "Показать пароль")
+                                        contentDescription = LocalizedText(if (showPassword) "Скрыть пароль" else "Показать пароль"))
                                 }
                                 IconButton(onClick = { onCopy(entry.password) }) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = "Копировать пароль")
+                                    Icon(Icons.Default.ContentCopy, contentDescription = LocalizedText("Копировать пароль"))
                                 }
                             }
                         }
@@ -2589,7 +2781,7 @@ private fun EntryDetail(
                                 Text(currentTotp?.value ?: "------", Modifier.weight(1f),
                                     style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                                 IconButton(onClick = { currentTotp?.value?.let(onCopy) }, enabled = currentTotp != null) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = "Копировать код 2FA")
+                                    Icon(Icons.Default.ContentCopy, contentDescription = LocalizedText("Копировать код 2FA"))
                                 }
                             }
                             Text(currentTotp?.let { "Новый код через ${it.secondsRemaining} с" }
@@ -2698,7 +2890,7 @@ private fun GroupsContent(
             TopAppBar(
                 title = { Text("Папки и коллекции", fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = "Назад") }
+                    IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = LocalizedText("Назад")) }
                 }
             )
         }
@@ -2867,7 +3059,7 @@ private fun GroupEntriesContent(
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад") } }
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, LocalizedText("Назад")) } }
             )
         },
         floatingActionButton = {
@@ -2913,7 +3105,7 @@ private fun GroupEntriesContent(
                                     maxLines = 1
                                 )
                             }
-                            Icon(Icons.Default.ArrowBack, contentDescription = "Открыть запись",
+                            Icon(Icons.Default.ArrowBack, contentDescription = LocalizedText("Открыть запись"),
                                 modifier = Modifier.rotate(180f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
@@ -2993,7 +3185,7 @@ private fun GroupItemCard(group: VaultGroup, onClick: () -> Unit, onDelete: () -
             Text(group.name, Modifier.weight(1f).padding(horizontal = 12.dp),
                 style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
             IconButton(onClick = onDelete) {
-                Icon(Icons.Default.Delete, contentDescription = "Удалить ${group.name}", tint = MaterialTheme.colorScheme.error)
+                Icon(Icons.Default.Delete, contentDescription = LocalizedText("Удалить ${group.name}"), tint = MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -3033,7 +3225,7 @@ private fun PasskeysContent(
         topBar = {
             TopAppBar(
                 title = { Text("Passkeys", fontWeight = FontWeight.SemiBold) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад") } }
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, LocalizedText("Назад")) } }
             )
         }
     ) { innerPadding ->
@@ -3104,7 +3296,7 @@ private fun PasskeysContent(
                                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             IconButton(onClick = { pendingDelete = item }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Удалить Passkey", tint = MaterialTheme.colorScheme.error)
+                                Icon(Icons.Default.Delete, contentDescription = LocalizedText("Удалить Passkey"), tint = MaterialTheme.colorScheme.error)
                             }
                         }
                     }
@@ -3145,7 +3337,7 @@ private fun SecurityCheckContent(
         topBar = {
             TopAppBar(
                 title = { Text("Аудит безопасности", fontWeight = FontWeight.SemiBold) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад") } }
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, LocalizedText("Назад")) } }
             )
         }
     ) { innerPadding ->
@@ -3376,6 +3568,7 @@ private fun AuditStatTile(value: String, label: String, modifier: Modifier = Mod
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsContent(
+    language: KeyNodeLanguage, onLanguageChange: (KeyNodeLanguage) -> Unit, onPrivacyPolicy: () -> Unit,
     dark: Boolean, onDark: (Boolean) -> Unit, autoLock: Int, onAutoLock: (Int) -> Unit,
     biometric: Boolean, biometricAvailable: Boolean, onBiometric: (Boolean) -> Unit,
     onExport: () -> Unit, onImport: () -> Unit, onAutofillSettings: () -> Unit,
@@ -3388,7 +3581,7 @@ private fun SettingsContent(
         topBar = {
             TopAppBar(
                 title = { Text("Настройки", fontWeight = FontWeight.SemiBold) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад") } }
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, LocalizedText("Назад")) } }
             )
         }
     ) { innerPadding ->
@@ -3398,15 +3591,78 @@ private fun SettingsContent(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
-                SettingsCard("Внешний вид", "Настройте внешний вид приложения.") {
+                SettingsCard("Приложение", "Язык интерфейса, тема оформления и автоматическая блокировка.") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Язык")
+                            Text(
+                                if (language == KeyNodeLanguage.RUSSIAN) "Русский" else "English",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                onLanguageChange(
+                                    if (language == KeyNodeLanguage.RUSSIAN) KeyNodeLanguage.ENGLISH else KeyNodeLanguage.RUSSIAN
+                                )
+                            }
+                        ) {
+                            Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (language == KeyNodeLanguage.RUSSIAN) "Переключить на английский" else "Переключить на русский")
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                     SettingSwitch("Тёмная тема", dark, onDark)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Автоблокировка", fontWeight = FontWeight.Medium)
+                        Text(
+                            "Через какое время бездействия автоматически блокировать хранилище?",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val options = listOf(1, 5, 10, 15, 30, 0)
+                        fun labelFor(value: Int) = if (value == 0) "При каждом сворачивании" else "Через $value мин."
+                        var expanded by remember { mutableStateOf(false) }
+                        ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+                            OutlinedTextField(
+                                value = labelFor(autoLock),
+                                onValueChange = {},
+                                readOnly = true,
+                                modifier = Modifier.fillMaxWidth().menuAnchor(),
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                            )
+                            ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                                options.forEach { value ->
+                                    DropdownMenuItem(
+                                        text = { Text(labelFor(value)) },
+                                        onClick = {
+                                            onAutoLock(value)
+                                            expanded = false
+                                        },
+                                        trailingIcon = if (autoLock == value) {
+                                            { Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary) }
+                                        } else null
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
             item {
-                SettingsCard("Защита профиля", "Управляйте способами доступа к зашифрованному хранилищу.") {
-                    SettingSwitch("Разблокировка по биометрии", biometric, onBiometric,
-                        enabled = biometricAvailable || biometric)
+                SettingsCard("Защита", "Способы подтверждения доступа к зашифрованному хранилищу.") {
+                    SettingSwitch(
+                        "Разблокировка по биометрии", biometric, onBiometric,
+                        enabled = biometricAvailable || biometric
+                    )
                     StatusLine(
                         title = "Биометрия устройства",
                         value = if (biometricAvailable) "Сильная биометрия доступна" else "Не настроена на устройстве",
@@ -3426,40 +3682,6 @@ private fun SettingsContent(
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             modifier = Modifier.fillMaxWidth()
                         )
-                    }
-                }
-            }
-
-            item {
-                SettingsCard("Автоблокировка", "Через какое время бездействия автоматически блокировать хранилище?") {
-                    val options = listOf(1, 5, 10, 15, 30, 0)
-                    fun labelFor(value: Int) = if (value == 0) "При каждом сворачивании" else "Через $value мин."
-                    var expanded by remember { mutableStateOf(false) }
-                    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
-                        OutlinedTextField(
-                            value = labelFor(autoLock),
-                            onValueChange = {},
-                            readOnly = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .menuAnchor(),
-                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                        )
-                        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                            options.forEach { value ->
-                                DropdownMenuItem(
-                                    text = { Text(labelFor(value)) },
-                                    onClick = {
-                                        onAutoLock(value)
-                                        expanded = false
-                                    },
-                                    trailingIcon = if (autoLock == value) {
-                                        { Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary) }
-                                    } else null
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -3488,12 +3710,17 @@ private fun SettingsContent(
             item {
                 SettingsCard("Автозаполнение", "Используйте сохранённые данные в приложениях и на сайтах.") {
                     Text(
-                        "KeyNode может предлагать логины и пароли через системный Autofill Android. Перед выдачей данных требуется подтвердить источник, а затем пройти биометрию или ввести PIN.",
+                        "Сначала Android покажет подходящие аккаунты для сайта или приложения. Выберите нужный логин — только после выбора KeyNode запросит биометрию или PIN и подставит пароль. Сохранение после входа не требует PIN. Включите KeyNode в системных настройках Autofill; разрешения «поверх окон» и постоянная фоновая работа не нужны.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        "Для сайтов используется точное совпадение домена, для приложений — package ID. Поддомены и похожие адреса автоматически не считаются совпадением.",
+                        "Важно для Google Chrome: кроме выбора KeyNode в настройках Android, откройте настройки Chrome → Автозаполнение и включите «Использовать другую службу автозаполнения». В других браузерах проверьте наличие аналогичного переключателя стороннего Autofill.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        "Для сайтов используется точное совпадение домена (с поддержкой варианта с www), для приложений — package ID. Поддомены и похожие адреса автоматически не считаются совпадением.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -3554,14 +3781,29 @@ private fun SettingsContent(
             }
 
             item {
-                Text(
-                    "KeyNode · локальное зашифрованное хранилище",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelSmall,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    softWrap = true,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        "KeyNode · локальное зашифрованное хранилище",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelSmall,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        softWrap = true
+                    )
+                    Text(
+                        "Политика конфиденциальности",
+                        modifier = Modifier
+                            .clickable(onClick = onPrivacyPolicy)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelMedium,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        textDecoration = TextDecoration.Underline
+                    )
+                }
             }
         }
     }
@@ -3619,10 +3861,10 @@ private fun AttachmentFilesSection(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 IconButton(onClick = { onExportAttachment(attachment) }) {
-                                    Icon(Icons.Default.FileDownload, contentDescription = "Экспортировать вложение")
+                                    Icon(Icons.Default.FileDownload, contentDescription = LocalizedText("Экспортировать вложение"))
                                 }
                                 IconButton(onClick = { onDeleteAttachment(attachment) }) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Удалить вложение",
+                                    Icon(Icons.Default.Delete, contentDescription = LocalizedText("Удалить вложение"),
                                         tint = MaterialTheme.colorScheme.error)
                                 }
                             }
@@ -3816,7 +4058,7 @@ private fun EntryEditorScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onDismiss) { Icon(Icons.Default.ArrowBack, contentDescription = "Назад") }
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.ArrowBack, contentDescription = LocalizedText("Назад")) }
                 }
             )
         },
@@ -3983,7 +4225,7 @@ private fun EntryEditorScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text("URL сайта или package *") },
-                            placeholder = { Text("https://example.com") },
+                            placeholder = { Text("Адрес сайта или приложения") },
                             singleLine = true,
                             shape = RoundedCornerShape(15.dp),
                             interactionSource = siteInteraction,
@@ -4026,7 +4268,7 @@ private fun EntryEditorScreen(
                                 IconButton(onClick = { passwordVisible = !passwordVisible }) {
                                     Icon(
                                         if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                        contentDescription = if (passwordVisible) "Скрыть пароль" else "Показать пароль"
+                                        contentDescription = LocalizedText(if (passwordVisible) "Скрыть пароль" else "Показать пароль")
                                     )
                                 }
                             },
@@ -4322,10 +4564,15 @@ private fun showBiometricCryptoPrompt(
         onFallback("Сильная биометрия сейчас недоступна. Войдите по PIN-коду.")
         return
     }
+    if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+        onFallback("Биометрический экран ещё не готов. Войдите по PIN-коду и повторите попытку.")
+        return
+    }
     val executor: Executor = ContextCompat.getMainExecutor(activity)
     val prompt = BiometricPrompt(activity, executor, object : BiometricPrompt.AuthenticationCallback() {
         override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
             super.onAuthenticationSucceeded(result)
+            (activity as? MainActivity)?.activeBiometricPrompt = null
             val authenticatedCipher = result.cryptoObject?.cipher
             if (authenticatedCipher == null) {
                 Log.e("KeyNodeBiometric", "Biometric success result did not contain CryptoObject cipher")
@@ -4334,24 +4581,34 @@ private fun showBiometricCryptoPrompt(
         }
         override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
             super.onAuthenticationError(errorCode, errString)
+            (activity as? MainActivity)?.activeBiometricPrompt = null
             Log.w("KeyNodeBiometric", "BiometricPrompt ended; errorCode=$errorCode message=$errString")
             val friendly = when (errorCode) {
-                10, 5 -> "Биометрический вход отменён. Войдите по PIN-коду."
+                10, 5 -> "Биометрический вход отменен. Войдите по PIN-коду."
                 13 -> "Выбран вход по PIN-коду."
                 7, 9 -> "Слишком много попыток биометрии. Используйте PIN-код."
                 else -> "Биометрический вход не выполнен. Войдите по PIN-коду."
             }
             onFallback(friendly)
         }
-        override fun onAuthenticationFailed() { super.onAuthenticationFailed() }
+        override fun onAuthenticationFailed() {
+            super.onAuthenticationFailed()
+            Log.d("KeyNodeBiometric", "Fingerprint/biometric sample was not recognized; waiting for retry")
+        }
     })
+    (activity as? MainActivity)?.activeBiometricPrompt = prompt
     val info = BiometricPrompt.PromptInfo.Builder()
-        .setTitle(title)
-        .setSubtitle(subtitle)
+        .setTitle(AppLanguage.text(activity, title))
+        .setSubtitle(AppLanguage.text(activity, subtitle))
         .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-        .setNegativeButtonText("Использовать PIN")
+        .setNegativeButtonText(AppLanguage.text(activity, "Использовать PIN"))
         .build()
-    prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+    runCatching { prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher)) }
+        .onFailure {
+            (activity as? MainActivity)?.activeBiometricPrompt = null
+            Log.e("KeyNodeBiometric", "Could not launch the biometric prompt", it)
+            onFallback("Не удалось запустить биометрическую проверку. Войдите по PIN-коду.")
+        }
 }
 
 private fun isValidSiteOrPackage(raw: String): Boolean {

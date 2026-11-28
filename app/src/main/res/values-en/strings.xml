@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">KeyNode</string>
+    <string name="autofill_service_name">KeyNode Autofill</string>
+    <string name="autofill_service_description">KeyNode. Secure username and password autofill with user confirmation.</string>
+    <string name="credential_provider_name">KeyNode Passkeys</string>
+    <string name="credential_provider_subtitle">Local Passkey manager for KeyNode</string>
+    <string name="privacy_policy_url">https://github.com/EvgenyAlex21/KeyNode-Mobileapp/blob/main/docs/PRIVACY_POLICY.md</string>
+</resources>

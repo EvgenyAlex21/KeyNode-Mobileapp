@@ -16,6 +16,7 @@ import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.credentials.PublicKeyCredential
 import androidx.credentials.provider.PendingIntentHandler
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.whenResumed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -26,6 +27,8 @@ import java.util.concurrent.Executor
 class PasskeyFlowActivity : FragmentActivity() {
     private var activeProfile: String = ""
     private var operationFinished = false
+
+    private fun tr(source: String): String = AppLanguage.text(this, source)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -192,20 +195,26 @@ class PasskeyFlowActivity : FragmentActivity() {
             }
         })
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(title)
-            .setSubtitle("Подтвердите доступ к криптографическому ключу хранилища")
+            .setTitle(tr(title))
+            .setSubtitle(tr("Подтвердите доступ к криптографическому ключу хранилища"))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("Отмена")
+            .setNegativeButtonText(tr("Отмена"))
             .setConfirmationRequired(true)
             .build()
-        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        lifecycleScope.launch {
+            lifecycle.whenResumed {
+                if (!isFinishing && !operationFinished) {
+                    prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+                }
+            }
+        }
     }
 
     private fun cancel(message: String) {
         if (operationFinished) return
         operationFinished = true
         if (activeProfile.isNotBlank()) ProfileKeyProtection.cancelPendingBiometric(activeProfile)
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        Toast.makeText(this, tr(message), Toast.LENGTH_LONG).show()
         setResult(Activity.RESULT_CANCELED)
         finish()
     }

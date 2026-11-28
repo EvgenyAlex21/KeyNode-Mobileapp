@@ -34,10 +34,10 @@ class KeyNodeCredentialProviderService : CredentialProviderService() {
         try {
             if (cancellationSignal.isCanceled) return
             val passkeyRequest = request as? BeginCreatePublicKeyCredentialRequest
-                ?: throw IllegalArgumentException("Тип учётных данных не поддерживается")
+                ?: throw IllegalArgumentException(AppLanguage.text(this, "Тип учётных данных не поддерживается"))
             PasskeyProtocol.parseCreateOptions(passkeyRequest.requestJson)
             val pending = pendingIntent(ACTION_CREATE)
-            callback.onResult(BeginCreateCredentialResponse(listOf(CreateEntry("Личное хранилище KeyNode", pending))))
+            callback.onResult(BeginCreateCredentialResponse(listOf(CreateEntry(AppLanguage.text(this, "Личное хранилище KeyNode"), pending))))
         } catch (t: Throwable) {
             Log.w(TAG, "Passkey create query rejected", t)
             callback.onError(CreateCredentialUnknownException())
@@ -53,7 +53,7 @@ class KeyNodeCredentialProviderService : CredentialProviderService() {
             if (cancellationSignal.isCanceled) return
             val vault = VaultSession.currentVault()
             if (vault == null) {
-                val action = AuthenticationAction("Разблокировать KeyNode", pendingIntent(ACTION_UNLOCK))
+                val action = AuthenticationAction(AppLanguage.text(this, "Разблокировать KeyNode"), pendingIntent(ACTION_UNLOCK))
                 callback.onResult(BeginGetCredentialResponse.Builder().addAuthenticationAction(action).build())
                 return
             }

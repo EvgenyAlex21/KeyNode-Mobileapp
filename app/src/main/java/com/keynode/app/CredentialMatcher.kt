@@ -11,8 +11,8 @@ object CredentialMatcher {
 
         if (!targetDomain.isNullOrBlank()) {
             val savedHost = hostOf(saved) ?: return false
-            val requestedHost = normalizeHost(targetDomain) ?: return false
-            return savedHost == requestedHost
+            val requestedHost = hostOf(targetDomain) ?: return false
+            return comparableWebHost(savedHost) == comparableWebHost(requestedHost)
         }
 
         if (!targetPackage.isNullOrBlank()) {
@@ -39,6 +39,9 @@ object CredentialMatcher {
             null
         }
     }
+
+    /** Treat www.example.com and example.com as the same website, without wildcard subdomains. */
+    private fun comparableWebHost(host: String): String = host.removePrefix("www.")
 
     private fun normalizeHost(host: String): String? {
         return try {
