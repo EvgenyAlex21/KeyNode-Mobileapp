@@ -1,0 +1,69 @@
+# Gradle / Android build output and caches
+.gradle/
+**/.gradle/
+**/build/
+gradleBuild/
+out/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.jar
+*.so
+*.o
+*.a
+*.hprof
+output-metadata.json
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+.run/
+.navigation/
+.kotlin/
+
+# Signing material and local secrets (never commit)
+*.jks
+*.keystore
+*.key
+*.pem
+*.p12
+*.pfx
+key.properties
+keystore.properties
+secrets.properties
+credentials.json
+.env
+.env.*
+secrets/
+secret/
+
+# Google / Firebase local config
+**/google-services.json
+**/GoogleService-Info.plist
+
+# Local databases, backups and credential exports
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.kbx
+*passwords*.csv
+*Passwords.csv
+*credentials*.csv
+*export*.xlsx
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~

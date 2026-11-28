@@ -1,0 +1,2 @@
+-keep class androidx.biometric.** { *; }
+-keep class com.keynode.app.** { *; }
