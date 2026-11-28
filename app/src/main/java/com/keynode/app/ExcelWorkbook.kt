@@ -12,7 +12,7 @@ import java.util.zip.ZipOutputStream
 
 /** Minimal OOXML .xlsx reader/writer. Uses inline strings, so there is no sharedStrings part. */
 object ExcelWorkbook {
-    val headers = listOf("Название", "URL или пакет", "Логин", "Пароль", "Заметка", "Секрет TOTP", "Тип записи")
+    val headers = listOf("Название", "URL или пакет", "Логин", "Пароль", "Заметка", "Секрет TOTP", "Тип записи", "Папка", "Коллекция")
     private const val MAX_ROWS = 5_000
     private const val MAX_CELL_CHARS = 32_767
     private const val MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
@@ -54,7 +54,7 @@ object ExcelWorkbook {
                 entries.forEachIndexed { index, entry ->
                     appendRow(index + 2, listOf(
                         entry.title, entry.site, entry.username, entry.password,
-                        entry.note, entry.totpSecret, entry.type.name
+                        entry.note, entry.totpSecret, entry.type.name, entry.folderName, entry.collectionName
                     ))
                 }
                 append("</sheetData></worksheet>")
@@ -103,8 +103,9 @@ object ExcelWorkbook {
         val columnCount = when (headerRow.keys.maxOrNull()?.plus(1)) {
             5 -> 5 // legacy 1.0–1.4 workbooks
             6 -> 6 // legacy 1.5–1.6 workbooks
-            7 -> 7 // current format with standalone secure notes
-            else -> throw IllegalArgumentException("Ожидается 5, 6 или 7 столбцов фиксированного формата KeyNode")
+            7 -> 7 // legacy 1.7.0 format with secure notes
+            9 -> 9 // current format with folders and collections
+            else -> throw IllegalArgumentException("Ожидается 5, 6, 7 или 9 столбцов фиксированного формата KeyNode")
         }
         require(headerRow.keys.all { it in 0 until columnCount }) { "В заголовке обнаружены лишние столбцы" }
         val actualHeaders = (0 until columnCount).map { headerRow[it].orEmpty() }
@@ -142,7 +143,8 @@ object ExcelWorkbook {
             }
             Entry(
                 title = values[0], site = values[1], username = values[2],
-                password = values[3], note = values[4], totpSecret = totp, type = type
+                password = values[3], note = values[4], totpSecret = totp, type = type,
+                folderName = values.getOrElse(7) { "" }, collectionName = values.getOrElse(8) { "" }
             )
         }
     }

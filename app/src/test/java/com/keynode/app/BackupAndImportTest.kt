@@ -11,6 +11,9 @@ import java.io.ByteArrayOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import java.security.KeyPairGenerator
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
 
 class BackupAndImportTest {
     @Test
@@ -133,6 +136,106 @@ class BackupAndImportTest {
         assertThrows(IllegalArgumentException::class.java) {
             EncryptedBackup.decryptBackup(encoded, "incorrect passphrase".toCharArray())
         }
+    }
+
+    @Test
+    fun encryptedVaultBackupVersionTwoRoundTripsFullArchive() {
+        val content = byteArrayOf(0, 1, 2, 3, 4, 5, 0xff.toByte())
+        val entry = Entry(
+            title = "Паспортные данные", site = "", username = "", password = "",
+            note = "Заметка", type = EntryType.SECURE_NOTE, folderName = "Личное", collectionName = "Документы"
+        )
+        val snapshot = VaultBackupArchive.Snapshot(
+            entries = listOf(entry), folders = listOf("Личное"), collections = listOf("Документы"),
+            passkeys = emptyList(),
+            attachments = listOf(VaultBackupArchive.Attachment(0, "scan.bin", "application/octet-stream", content.clone()))
+        )
+        val archive = VaultBackupArchive.write(snapshot)
+        val encoded = EncryptedBackup.encryptVaultArchive(archive, "Strong passphrase".toCharArray())
+        assertEquals(2, EncryptedBackup.versionOf(encoded))
+        val plain = EncryptedBackup.decryptBackup(encoded, "Strong passphrase".toCharArray())
+        val restored = VaultBackupArchive.read(plain)
+        try {
+            assertEquals(listOf(entry), restored.entries)
+            assertEquals(listOf("Личное"), restored.folders)
+            assertEquals(listOf("Документы"), restored.collections)
+            assertEquals("scan.bin", restored.attachments.single().fileName)
+            assertArrayEquals(content, restored.attachments.single().bytes)
+            assertTrue(restored.passkeys.isEmpty())
+        } finally {
+            restored.clearSensitive()
+            plain.fill(0)
+            archive.fill(0)
+            snapshot.clearSensitive()
+            content.fill(0)
+        }
+    }
+
+    @Test
+    fun encryptedBackupV1RemainsReadableAndV2RejectsWrongPassword() {
+        val legacy = EncryptedBackup.encryptXlsx(byteArrayOf(8, 9), "Strong passphrase".toCharArray())
+        val current = EncryptedBackup.encryptVaultArchive(byteArrayOf(7, 6), "Strong passphrase".toCharArray())
+        assertEquals(1, EncryptedBackup.versionOf(legacy))
+        assertEquals(2, EncryptedBackup.versionOf(current))
+        assertArrayEquals(byteArrayOf(8, 9), EncryptedBackup.decryptBackup(legacy, "Strong passphrase".toCharArray()))
+        assertThrows(IllegalArgumentException::class.java) {
+            EncryptedBackup.decryptBackup(current, "incorrect passphrase".toCharArray())
+        }
+    }
+
+    @Test
+    fun completeBackupPreservesPasskeyKeyPairAndSignCounter() {
+        val generator = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val pair = generator.generateKeyPair()
+        val credential = PasskeyCredential(
+            rpId = "example.com",
+            credentialId = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(24) { it.toByte() }),
+            userHandle = Base64.getUrlEncoder().withoutPadding().encodeToString(byteArrayOf(1, 2, 3, 4)),
+            userName = "alice", displayName = "Alice",
+            privateKeyPkcs8 = pair.private.encoded, publicKeySpki = pair.public.encoded,
+            createdAt = 1_700_000_000_000, signCount = 19
+        )
+        val snapshot = VaultBackupArchive.Snapshot(emptyList(), emptyList(), emptyList(), listOf(credential), emptyList())
+        val archive = VaultBackupArchive.write(snapshot)
+        val restored = VaultBackupArchive.read(archive)
+        try {
+            val recovered = restored.passkeys.single()
+            assertEquals("example.com", recovered.rpId)
+            assertEquals(19L, recovered.signCount)
+            assertArrayEquals(credential.privateKeyPkcs8, recovered.privateKeyPkcs8)
+            assertArrayEquals(credential.publicKeySpki, recovered.publicKeySpki)
+        } finally {
+            restored.clearSensitive()
+            archive.fill(0)
+            snapshot.clearSensitive()
+        }
+    }
+
+    @Test
+    fun completeBackupRejectsPasskeyWithMismatchedPublicPrivateKeys() {
+        val generator = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val first = generator.generateKeyPair()
+        val second = generator.generateKeyPair()
+        val passkey = PasskeyCredential(
+            rpId = "example.com",
+            credentialId = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(24) { (it + 1).toByte() }),
+            userHandle = Base64.getUrlEncoder().withoutPadding().encodeToString(byteArrayOf(1, 2, 3)),
+            userName = "alice", displayName = "Alice",
+            privateKeyPkcs8 = first.private.encoded, publicKeySpki = second.public.encoded
+        )
+        val snapshot = VaultBackupArchive.Snapshot(emptyList(), emptyList(), emptyList(), listOf(passkey), emptyList())
+        assertThrows(IllegalArgumentException::class.java) { VaultBackupArchive.write(snapshot) }
+        snapshot.clearSensitive()
+    }
+
+    @Test
+    fun completeBackupRejectsAttachmentReferenceOutsideEntryList() {
+        val snapshot = VaultBackupArchive.Snapshot(
+            entries = emptyList(), folders = emptyList(), collections = emptyList(), passkeys = emptyList(),
+            attachments = listOf(VaultBackupArchive.Attachment(0, "x.bin", "application/octet-stream", byteArrayOf(1)))
+        )
+        assertThrows(IllegalArgumentException::class.java) { VaultBackupArchive.write(snapshot) }
+        snapshot.clearSensitive()
     }
 
     @Test

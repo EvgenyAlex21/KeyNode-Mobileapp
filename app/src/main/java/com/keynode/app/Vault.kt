@@ -8,6 +8,9 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.UUID
+import java.io.*
 import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -47,27 +50,64 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
                 "password TEXT NOT NULL," +
                 "note TEXT NOT NULL DEFAULT ''," +
                 "totp_secret TEXT NOT NULL DEFAULT ''," +
-                "entry_type TEXT NOT NULL DEFAULT 'LOGIN'" +
+                "entry_type TEXT NOT NULL DEFAULT 'LOGIN'," +
+                "folder_id TEXT NOT NULL DEFAULT ''," +
+                "collection_id TEXT NOT NULL DEFAULT ''" +
                 ")"
         )
+        createAuxiliaryTables(db)
+    }
+
+    private fun createAuxiliaryTables(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS vault_groups(id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_groups_kind ON vault_groups(kind)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS attachments(" +
+            "id TEXT PRIMARY KEY NOT NULL, entry_id INTEGER NOT NULL, file_name TEXT NOT NULL, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, " +
+            "FOREIGN KEY(entry_id) REFERENCES entries(id) ON DELETE CASCADE)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_attachments_entry ON attachments(entry_id)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS passkeys(" +
+            "id TEXT PRIMARY KEY NOT NULL, rp_id TEXT NOT NULL, credential_id TEXT NOT NULL, user_handle TEXT NOT NULL, " +
+            "user_name TEXT NOT NULL, display_name TEXT NOT NULL, private_key TEXT NOT NULL, public_key TEXT NOT NULL, created_at INTEGER NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_passkeys_created ON passkeys(created_at)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 3) {
-            db.execSQL("ALTER TABLE entries ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''")
+        if (oldVersion < 3) db.execSQL("ALTER TABLE entries ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''")
+        if (oldVersion < 4) db.execSQL("ALTER TABLE entries ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'LOGIN'")
+        if (oldVersion < 5) {
+            db.execSQL("ALTER TABLE entries ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE entries ADD COLUMN collection_id TEXT NOT NULL DEFAULT ''")
         }
-        if (oldVersion < 4) {
-            db.execSQL("ALTER TABLE entries ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'LOGIN'")
+        createAuxiliaryTables(db)
+        if (oldVersion < 8 && !hasColumn(db, "passkeys", "sign_count")) {
+            db.execSQL("ALTER TABLE passkeys ADD COLUMN sign_count INTEGER NOT NULL DEFAULT 0")
         }
     }
 
+    private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            while (cursor.moveToNext()) if (cursor.getString(1) == column) return true
+        }
+        return false
+    }
+
     override fun list(): List<Entry> {
+        val groupNames = mutableMapOf<String, Pair<GroupKind, String>>()
+        readableDatabase.rawQuery("SELECT id,name,kind FROM vault_groups", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0)
+                val kind = runCatching { GroupKind.valueOf(cursor.getString(2)) }.getOrDefault(GroupKind.FOLDER)
+                groupNames[id] = kind to decrypt(cursor.getString(1))
+            }
+        }
         val result = mutableListOf<Entry>()
         readableDatabase.rawQuery(
-            "SELECT id,title,site,username,password,note,totp_secret,entry_type FROM entries ORDER BY title COLLATE NOCASE",
+            "SELECT id,title,site,username,password,note,totp_secret,entry_type,folder_id,collection_id FROM entries ORDER BY id",
             null
         ).use { cursor ->
             while (cursor.moveToNext()) {
+                val folderId = cursor.getString(8).orEmpty()
+                val collectionId = cursor.getString(9).orEmpty()
                 result += Entry(
                     id = cursor.getLong(0),
                     title = decrypt(cursor.getString(1)),
@@ -76,15 +116,20 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
                     password = decrypt(cursor.getString(4)),
                     note = decrypt(cursor.getString(5)),
                     totpSecret = decrypt(cursor.getString(6)),
-                    type = runCatching { EntryType.valueOf(cursor.getString(7)) }.getOrDefault(EntryType.LOGIN)
+                    type = runCatching { EntryType.valueOf(cursor.getString(7)) }.getOrDefault(EntryType.LOGIN),
+                    folderId = folderId,
+                    collectionId = collectionId,
+                    folderName = groupNames[folderId]?.takeIf { it.first == GroupKind.FOLDER }?.second.orEmpty(),
+                    collectionName = groupNames[collectionId]?.takeIf { it.first == GroupKind.COLLECTION }?.second.orEmpty()
                 )
             }
         }
-        // Stored values are ciphertext; sort only after decrypting the labels.
         return result.sortedBy { it.title.lowercase(Locale.ROOT) }
     }
 
     override fun save(entry: Entry) {
+        val folderId = resolveGroupId(GroupKind.FOLDER, entry.folderId, entry.folderName)
+        val collectionId = resolveGroupId(GroupKind.COLLECTION, entry.collectionId, entry.collectionName)
         val values = arrayOf(
             encrypt(entry.title), encrypt(entry.site), encrypt(entry.username),
             encrypt(entry.password), encrypt(entry.note), encrypt(entry.totpSecret)
@@ -92,40 +137,356 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         val db = writableDatabase
         if (entry.id == 0L) {
             db.execSQL(
-                "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type) VALUES(?,?,?,?,?,?,?)",
-                values + arrayOf(entry.type.name)
+                "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type,folder_id,collection_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                values + arrayOf(entry.type.name, folderId, collectionId)
             )
         } else {
             db.execSQL(
-                "UPDATE entries SET title=?,site=?,username=?,password=?,note=?,totp_secret=?,entry_type=? WHERE id=?",
-                arrayOf<Any>(values[0], values[1], values[2], values[3], values[4], values[5], entry.type.name, entry.id)
+                "UPDATE entries SET title=?,site=?,username=?,password=?,note=?,totp_secret=?,entry_type=?,folder_id=?,collection_id=? WHERE id=?",
+                arrayOf<Any>(values[0], values[1], values[2], values[3], values[4], values[5], entry.type.name, folderId, collectionId, entry.id)
             )
         }
     }
 
+    fun listGroups(kind: GroupKind): List<VaultGroup> {
+        val result = mutableListOf<VaultGroup>()
+        readableDatabase.rawQuery("SELECT id,name,kind FROM vault_groups WHERE kind=?", arrayOf(kind.name)).use { cursor ->
+            while (cursor.moveToNext()) result += VaultGroup(cursor.getString(0), decrypt(cursor.getString(1)), kind)
+        }
+        return result.sortedBy { it.name.lowercase(Locale.ROOT) }
+    }
+
+    fun saveGroup(group: VaultGroup): VaultGroup {
+        val cleanName = group.name.trim()
+        require(cleanName.isNotBlank() && cleanName.length <= 80) { "Название группы должно содержать 1–80 символов" }
+        val existing = listGroups(group.kind).firstOrNull { it.name.equals(cleanName, ignoreCase = true) && it.id != group.id }
+        require(existing == null) { "Группа с таким названием уже существует" }
+        val id = group.id.ifBlank { UUID.randomUUID().toString() }
+        val db = writableDatabase
+        val value = encrypt(cleanName)
+        db.execSQL(
+            "INSERT OR REPLACE INTO vault_groups(id,name,kind) VALUES(?,?,?)",
+            arrayOf(id, value, group.kind.name)
+        )
+        return VaultGroup(id, cleanName, group.kind)
+    }
+
+    fun deleteGroup(id: String, kind: GroupKind) {
+        val column = if (kind == GroupKind.FOLDER) "folder_id" else "collection_id"
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.execSQL("UPDATE entries SET $column='' WHERE $column=?", arrayOf(id))
+            writableDatabase.delete("vault_groups", "id=? AND kind=?", arrayOf(id, kind.name))
+            writableDatabase.setTransactionSuccessful()
+        } finally { writableDatabase.endTransaction() }
+    }
+
+    private fun resolveGroupId(kind: GroupKind, id: String, name: String): String {
+        if (id.isNotBlank()) {
+            val exists = listGroups(kind).any { it.id == id }
+            if (exists) return id
+        }
+        if (name.isBlank()) return ""
+        return listGroups(kind).firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }?.id
+            ?: saveGroup(VaultGroup(name = name.trim(), kind = kind)).id
+    }
+
     override fun delete(id: Long) {
+        val attachmentIds = mutableListOf<String>()
+        readableDatabase.rawQuery("SELECT id FROM attachments WHERE entry_id=?", arrayOf(id.toString())).use { c ->
+            while (c.moveToNext()) attachmentIds += c.getString(0)
+        }
         writableDatabase.delete("entries", "id=?", arrayOf(id.toString()))
+        attachmentIds.forEach(::deleteAttachmentFile)
     }
 
     override fun replaceAll(entries: List<Entry>) {
+        require(entries.size <= 5_000) { "Превышен лимит записей" }
+        val existingAttachmentIds = mutableListOf<String>()
+        readableDatabase.rawQuery("SELECT id FROM attachments", null).use { c -> while (c.moveToNext()) existingAttachmentIds += c.getString(0) }
         val db = writableDatabase
         db.beginTransaction()
         try {
+            db.delete("attachments", null, null)
             db.delete("entries", null, null)
+            db.delete("vault_groups", null, null)
             entries.forEach { entry ->
+                val folderId = resolveGroupIdInTransaction(db, GroupKind.FOLDER, entry.folderId, entry.folderName)
+                val collectionId = resolveGroupIdInTransaction(db, GroupKind.COLLECTION, entry.collectionId, entry.collectionName)
                 db.execSQL(
-                    "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type) VALUES(?,?,?,?,?,?,?)",
+                    "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type,folder_id,collection_id) VALUES(?,?,?,?,?,?,?,?,?)",
                     arrayOf(
                         encrypt(entry.title), encrypt(entry.site), encrypt(entry.username),
-                        encrypt(entry.password), encrypt(entry.note), encrypt(entry.totpSecret), entry.type.name
+                        encrypt(entry.password), encrypt(entry.note), encrypt(entry.totpSecret),
+                        entry.type.name, folderId, collectionId
                     )
                 )
             }
             db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        } finally { db.endTransaction() }
+        existingAttachmentIds.forEach(::deleteAttachmentFile)
+    }
+
+    private fun resolveGroupIdInTransaction(db: SQLiteDatabase, kind: GroupKind, id: String, name: String): String {
+        if (id.isNotBlank()) {
+            db.rawQuery("SELECT id FROM vault_groups WHERE id=? AND kind=?", arrayOf(id, kind.name)).use { if (it.moveToFirst()) return id }
+        }
+        if (name.isBlank()) return ""
+        listGroups(kind).firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }?.let { return it.id }
+        val newId = UUID.randomUUID().toString()
+        db.execSQL("INSERT INTO vault_groups(id,name,kind) VALUES(?,?,?)", arrayOf(newId, encrypt(name.trim()), kind.name))
+        return newId
+    }
+
+    /** Creates a complete backup snapshot. Call only after the user has authenticated and explicitly requested export. */
+    fun snapshotForBackup(): VaultBackupArchive.Snapshot {
+        val entries = list()
+        val folders = listGroups(GroupKind.FOLDER).map { it.name }
+        val collections = listGroups(GroupKind.COLLECTION).map { it.name }
+        val passkeys = mutableListOf<PasskeyCredential>()
+        val attachments = mutableListOf<VaultBackupArchive.Attachment>()
+        try {
+            listPasskeySummaries().forEach { summary ->
+                passkeys += getPasskey(summary.id) ?: throw IllegalStateException("Passkey не удалось прочитать")
+            }
+            entries.forEachIndexed { index, entry ->
+                listAttachments(entry.id).forEach { info ->
+                    val (_, content) = decryptAttachment(info.id)
+                    attachments += VaultBackupArchive.Attachment(index, info.fileName, info.mimeType, content)
+                }
+            }
+            return VaultBackupArchive.Snapshot(entries, folders, collections, passkeys, attachments).also(VaultBackupArchive::validate)
+        } catch (t: Throwable) {
+            passkeys.forEach { it.privateKeyPkcs8.fill(0); it.publicKeySpki.fill(0) }
+            attachments.forEach { it.bytes.fill(0) }
+            throw t
         }
     }
+
+    /** Atomically replaces vault records from a fully validated decrypted archive. Attachment files are staged first. */
+    fun replaceFromBackup(snapshot: VaultBackupArchive.Snapshot) {
+        VaultBackupArchive.validate(snapshot)
+        val oldAttachmentIds = mutableListOf<String>()
+        readableDatabase.rawQuery("SELECT id FROM attachments", null).use { c -> while (c.moveToNext()) oldAttachmentIds += c.getString(0) }
+
+        val newFiles = mutableListOf<String>()
+        val stagedAttachmentIds = snapshot.attachments.map {
+            val id = UUID.randomUUID().toString()
+            val file = attachmentFile(id)
+            file.parentFile?.mkdirs()
+            try {
+                FileOutputStream(file).use { output ->
+                    val written = AttachmentFileCrypto.encrypt(
+                        ByteArrayInputStream(it.bytes), output, getOrCreateKey(), attachmentAad(id), MAX_ATTACHMENT_BYTES
+                    )
+                    require(written == it.bytes.size) { "Размер вложения изменился при восстановлении" }
+                }
+                newFiles += id
+                id
+            } catch (t: Throwable) {
+                file.delete()
+                newFiles.forEach(::deleteAttachmentFile)
+                throw t
+            }
+        }
+
+        val db = writableDatabase
+        try {
+            db.beginTransaction()
+            try {
+                db.delete("attachments", null, null)
+                db.delete("entries", null, null)
+                db.delete("vault_groups", null, null)
+                db.delete("passkeys", null, null)
+
+                val folderIds = snapshot.folders.associateWith { name ->
+                    UUID.randomUUID().toString().also { id ->
+                        db.execSQL("INSERT INTO vault_groups(id,name,kind) VALUES(?,?,?)", arrayOf(id, encrypt(name), GroupKind.FOLDER.name))
+                    }
+                }
+                val collectionIds = snapshot.collections.associateWith { name ->
+                    UUID.randomUUID().toString().also { id ->
+                        db.execSQL("INSERT INTO vault_groups(id,name,kind) VALUES(?,?,?)", arrayOf(id, encrypt(name), GroupKind.COLLECTION.name))
+                    }
+                }
+
+                val entryIds = snapshot.entries.map { entry ->
+                    val folderId = folderIds.entries.firstOrNull { it.key.equals(entry.folderName, true) }?.value.orEmpty()
+                    val collectionId = collectionIds.entries.firstOrNull { it.key.equals(entry.collectionName, true) }?.value.orEmpty()
+                    db.execSQL(
+                        "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type,folder_id,collection_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                        arrayOf(encrypt(entry.title), encrypt(entry.site), encrypt(entry.username), encrypt(entry.password),
+                            encrypt(entry.note), encrypt(entry.totpSecret), entry.type.name, folderId, collectionId)
+                    )
+                    db.rawQuery("SELECT last_insert_rowid()", null).use { c ->
+                        check(c.moveToFirst()) { "Не удалось получить id восстановленной записи" }
+                        c.getLong(0)
+                    }
+                }
+
+                snapshot.passkeys.forEach { key ->
+                    val id = UUID.randomUUID().toString()
+                    db.execSQL(
+                        "INSERT INTO passkeys(id,rp_id,credential_id,user_handle,user_name,display_name,private_key,public_key,created_at,sign_count) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        arrayOf(id, encrypt(key.rpId), encrypt(key.credentialId), encrypt(key.userHandle), encrypt(key.userName),
+                            encrypt(key.displayName), encrypt(Base64.encodeToString(key.privateKeyPkcs8, Base64.NO_WRAP)),
+                            encrypt(Base64.encodeToString(key.publicKeySpki, Base64.NO_WRAP)), key.createdAt, key.signCount)
+                    )
+                }
+
+                snapshot.attachments.forEachIndexed { index, attachment ->
+                    val entryId = entryIds[attachment.entryIndex]
+                    val id = stagedAttachmentIds[index]
+                    db.execSQL(
+                        "INSERT INTO attachments(id,entry_id,file_name,mime_type,byte_size) VALUES(?,?,?,?,?)",
+                        arrayOf(id, entryId, encrypt(attachment.fileName), encrypt(attachment.mimeType), attachment.bytes.size)
+                    )
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        } catch (t: Throwable) {
+            newFiles.forEach(::deleteAttachmentFile)
+            throw t
+        }
+        oldAttachmentIds.forEach(::deleteAttachmentFile)
+    }
+
+    fun addAttachment(entryId: Long, fileName: String, mimeType: String, input: InputStream, maxBytes: Int = MAX_ATTACHMENT_BYTES): AttachmentInfo {
+        require(entryId > 0L) { "Сначала сохраните запись" }
+        readableDatabase.rawQuery("SELECT id FROM entries WHERE id=?", arrayOf(entryId.toString())).use {
+            require(it.moveToFirst()) { "Запись не найдена" }
+        }
+        val currentTotal = readableDatabase.rawQuery("SELECT COALESCE(SUM(byte_size),0) FROM attachments", null).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+        require(currentTotal < MAX_TOTAL_ATTACHMENT_BYTES) { "Достигнут общий лимит вложений 100 МБ" }
+        require(maxBytes in 1..MAX_ATTACHMENT_BYTES) { "Некорректный лимит вложения" }
+        val id = UUID.randomUUID().toString()
+        val cleanName = fileName.substringAfterLast('/').substringAfterLast('\\').filter { it >= ' ' && it != '\u007f' }.take(120).ifBlank { "attachment.bin" }
+        val cleanMime = mimeType.substringBefore(';').take(120).ifBlank { "application/octet-stream" }
+        val file = attachmentFile(id)
+        file.parentFile?.mkdirs()
+        try {
+            val allowed = minOf(maxBytes.toLong(), MAX_TOTAL_ATTACHMENT_BYTES - currentTotal).coerceAtLeast(0).toInt()
+            val written = FileOutputStream(file).use { raw ->
+                AttachmentFileCrypto.encrypt(input, raw, getOrCreateKey(), attachmentAad(id), allowed)
+            }
+            require(currentTotal + written <= MAX_TOTAL_ATTACHMENT_BYTES) { "Достигнут общий лимит вложений 100 МБ" }
+            writableDatabase.execSQL(
+                "INSERT INTO attachments(id,entry_id,file_name,mime_type,byte_size) VALUES(?,?,?,?,?)",
+                arrayOf(id, entryId, encrypt(cleanName), encrypt(cleanMime), written)
+            )
+            return AttachmentInfo(id, entryId, cleanName, cleanMime, written)
+        } catch (t: Throwable) {
+            file.delete()
+            throw t
+        }
+    }
+
+    fun listAttachments(entryId: Long): List<AttachmentInfo> {
+        val result = mutableListOf<AttachmentInfo>()
+        readableDatabase.rawQuery("SELECT id,entry_id,file_name,mime_type,byte_size FROM attachments WHERE entry_id=? ORDER BY rowid", arrayOf(entryId.toString())).use { c ->
+            while (c.moveToNext()) result += AttachmentInfo(c.getString(0), c.getLong(1), decrypt(c.getString(2)), decrypt(c.getString(3)), c.getLong(4))
+        }
+        return result
+    }
+
+    /** Decrypts into a bounded byte array; authentication tag is validated before bytes are returned. */
+    fun decryptAttachment(id: String): Pair<AttachmentInfo, ByteArray> {
+        val metadata = readableDatabase.rawQuery(
+            "SELECT id,entry_id,file_name,mime_type,byte_size FROM attachments WHERE id=?", arrayOf(id)
+        ).use { c ->
+            if (!c.moveToFirst()) throw IllegalArgumentException("Вложение не найдено")
+            AttachmentInfo(c.getString(0), c.getLong(1), decrypt(c.getString(2)), decrypt(c.getString(3)), c.getLong(4))
+        }
+        require(metadata.sizeBytes in 1..MAX_ATTACHMENT_BYTES.toLong()) { "Некорректный размер вложения" }
+        val file = attachmentFile(id)
+        require(file.isFile && file.length() <= MAX_ATTACHMENT_BYTES + 12L + 16L) { "Зашифрованный файл вложения отсутствует или повреждён" }
+        val bytes = FileInputStream(file).use { raw ->
+            AttachmentFileCrypto.decrypt(raw, getOrCreateKey(), attachmentAad(id), MAX_ATTACHMENT_BYTES, metadata.sizeBytes)
+        }
+        return metadata to bytes
+    }
+
+    fun deleteAttachment(id: String) {
+        writableDatabase.delete("attachments", "id=?", arrayOf(id))
+        deleteAttachmentFile(id)
+    }
+
+    private fun attachmentAad(id: String) = "KeyNodeAttachment:${profileToken(profileId)}:$id:v1".toByteArray(Charsets.UTF_8)
+    private fun attachmentDirectory(): File = File(appContext.filesDir, "keynode/attachments/${profileToken(profileId)}")
+    private fun attachmentFile(id: String): File {
+        require(id.matches(Regex("[0-9a-fA-F-]{36}"))) { "Invalid attachment id" }
+        return File(attachmentDirectory(), "$id.kna")
+    }
+    private fun deleteAttachmentFile(id: String) { runCatching { attachmentFile(id).delete() } }
+
+    fun savePasskey(passkey: PasskeyCredential): PasskeyCredential {
+        require(passkey.rpId.isNotBlank() && passkey.credentialId.isNotBlank())
+        require(passkey.privateKeyPkcs8.isNotEmpty() && passkey.publicKeySpki.isNotEmpty())
+        val id = passkey.id.ifBlank { UUID.randomUUID().toString() }
+        writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO passkeys(id,rp_id,credential_id,user_handle,user_name,display_name,private_key,public_key,created_at,sign_count) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            arrayOf(id, encrypt(passkey.rpId), encrypt(passkey.credentialId), encrypt(passkey.userHandle), encrypt(passkey.userName),
+                encrypt(passkey.displayName), encrypt(Base64.encodeToString(passkey.privateKeyPkcs8, Base64.NO_WRAP)), encrypt(Base64.encodeToString(passkey.publicKeySpki, Base64.NO_WRAP)), passkey.createdAt, passkey.signCount)
+        )
+        return passkey.copy(id = id, privateKeyPkcs8 = passkey.privateKeyPkcs8.clone(), publicKeySpki = passkey.publicKeySpki.clone())
+    }
+
+    /** Metadata-only passkey query. Private keys are never decrypted during provider discovery. */
+    fun listPasskeySummaries(rpId: String? = null): List<PasskeySummary> {
+        val result = mutableListOf<PasskeySummary>()
+        readableDatabase.rawQuery(
+            "SELECT id,rp_id,credential_id,user_handle,user_name,display_name,created_at,sign_count FROM passkeys",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val summary = PasskeySummary(
+                    id = c.getString(0),
+                    rpId = decrypt(c.getString(1)),
+                    credentialId = decrypt(c.getString(2)),
+                    userHandle = decrypt(c.getString(3)),
+                    userName = decrypt(c.getString(4)),
+                    displayName = decrypt(c.getString(5)),
+                    createdAt = c.getLong(6),
+                    signCount = c.getLong(7)
+                )
+                if (rpId == null || summary.rpId.equals(rpId, ignoreCase = true)) result += summary
+            }
+        }
+        return result
+    }
+
+    /** Decrypt exactly one private key only after the caller has passed the biometric gate. */
+    fun getPasskey(id: String): PasskeyCredential? = readableDatabase.rawQuery(
+        "SELECT id,rp_id,credential_id,user_handle,user_name,display_name,private_key,public_key,created_at,sign_count FROM passkeys WHERE id=?",
+        arrayOf(id)
+    ).use { c ->
+        if (!c.moveToFirst()) return@use null
+        PasskeyCredential(
+            id = c.getString(0),
+            rpId = decrypt(c.getString(1)),
+            credentialId = decrypt(c.getString(2)),
+            userHandle = decrypt(c.getString(3)),
+            userName = decrypt(c.getString(4)),
+            displayName = decrypt(c.getString(5)),
+            privateKeyPkcs8 = Base64.decode(decrypt(c.getString(6)), Base64.NO_WRAP),
+            publicKeySpki = Base64.decode(decrypt(c.getString(7)), Base64.NO_WRAP),
+            createdAt = c.getLong(8),
+            signCount = c.getLong(9)
+        )
+    }
+
+    fun incrementPasskeySignCount(id: String): Long {
+        val db = writableDatabase
+        db.execSQL("UPDATE passkeys SET sign_count=sign_count+1 WHERE id=?", arrayOf(id))
+        return db.rawQuery("SELECT sign_count FROM passkeys WHERE id=?", arrayOf(id)).use { c ->
+            require(c.moveToFirst()) { "Passkey не найдена" }
+            c.getLong(0)
+        }
+    }
+
+    fun deletePasskey(id: String) { writableDatabase.delete("passkeys", "id=?", arrayOf(id)) }
 
     /** Preserve data created by the first single-profile prototype when upgrading. */
     private fun migrateLegacySingleProfileIfNeeded() {
@@ -232,11 +593,13 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
     }
 
     companion object {
-        private const val DATABASE_VERSION = 4
+        private const val DATABASE_VERSION = 8
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val GCM_IV_BYTES = 12
         private const val GCM_TAG_BITS = 128
+        const val MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+        const val MAX_TOTAL_ATTACHMENT_BYTES = 100L * 1024 * 1024
 
         internal fun profileToken(profileId: String): String = MessageDigest
             .getInstance("SHA-256")
@@ -254,6 +617,19 @@ interface VaultRepository {
 }
 
 enum class EntryType { LOGIN, SECURE_NOTE }
+enum class GroupKind { FOLDER, COLLECTION }
+
+data class VaultGroup(val id: String = "", val name: String, val kind: GroupKind)
+data class AttachmentInfo(val id: String, val entryId: Long, val fileName: String, val mimeType: String, val sizeBytes: Long)
+data class PasskeySummary(
+    val id: String, val rpId: String, val credentialId: String, val userHandle: String,
+    val userName: String, val displayName: String, val createdAt: Long, val signCount: Long
+)
+data class PasskeyCredential(
+    val id: String = "", val rpId: String, val credentialId: String, val userHandle: String,
+    val userName: String, val displayName: String, val privateKeyPkcs8: ByteArray, val publicKeySpki: ByteArray,
+    val createdAt: Long = System.currentTimeMillis(), val signCount: Long = 0L
+)
 
 data class Entry(
     val id: Long = 0,
@@ -263,5 +639,29 @@ data class Entry(
     val password: String = "",
     val note: String = "",
     val totpSecret: String = "",
-    val type: EntryType = EntryType.LOGIN
+    val type: EntryType = EntryType.LOGIN,
+    val folderId: String = "",
+    val collectionId: String = "",
+    val folderName: String = "",
+    val collectionName: String = ""
 )
+
+
+/** In-process hint only. Never stores DEKs or credentials; used to avoid reopening a locked vault in provider query phase. */
+object VaultSession {
+    @Volatile private var activeProfileId: String? = null
+    @Volatile private var activeVault: Vault? = null
+
+    @Synchronized fun set(profile: String, vault: Vault) {
+        activeProfileId = ProfileAuth.normalizeProfile(profile)
+        activeVault = vault
+    }
+
+    @Synchronized fun clear() {
+        activeProfileId = null
+        activeVault = null
+    }
+
+    fun currentVault(): Vault? = activeVault
+    fun currentProfile(): String? = activeProfileId
+}

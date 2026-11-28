@@ -24,6 +24,11 @@
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
         <activity
+            android:name=".PasskeyFlowActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <activity
             android:name=".MainActivity"
             android:exported="true"
             android:windowSoftInputMode="adjustResize">
@@ -32,6 +37,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Android 14+ Credential Provider. Native-app RP IDs require a valid Digital Asset Link. -->
+        <service
+            android:name=".KeyNodeCredentialProviderService"
+            android:label="KeyNode Passkeys"
+            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.credentials.CredentialProviderService" />
+            </intent-filter>
+            <meta-data android:name="android.credentials.provider" android:resource="@xml/credential_provider" />
+        </service>
         <!-- Every response is gated by AutofillAuthActivity (PIN or biometric confirmation). -->
         <service
             android:name=".KeyNodeAutofillService"
