@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import android.os.CancellationSignal
+import android.util.Log
 import android.service.autofill.AutofillService
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
@@ -13,6 +14,8 @@ import android.service.autofill.SaveInfo
 import android.service.autofill.SaveRequest
 import android.widget.RemoteViews
 
+private const val AUTOFILL_LOG_TAG = "KeyNodeAutofill"
+
 /** Supplies credentials only through an Android-authenticated Autofill response. */
 class KeyNodeAutofillService : AutofillService() {
     override fun onFillRequest(
@@ -21,6 +24,7 @@ class KeyNodeAutofillService : AutofillService() {
         callback: FillCallback
     ) {
         if (cancellationSignal.isCanceled) {
+            Log.d(AUTOFILL_LOG_TAG, "Fill request cancelled before parsing")
             callback.onSuccess(null as FillResponse?)
             return
         }
@@ -29,9 +33,11 @@ class KeyNodeAutofillService : AutofillService() {
             val fields = structure?.let(AutofillStructureParser::parse)
             val ids = fields?.ids().orEmpty()
             if (fields == null || ids.isEmpty()) {
+                Log.d(AUTOFILL_LOG_TAG, "No supported fields detected")
                 callback.onSuccess(null as FillResponse?)
                 return
             }
+            Log.i(AUTOFILL_LOG_TAG, "Fill fields detected: package=${fields.packageName}, username=${fields.usernameId != null}, password=${fields.passwordId != null}")
 
             val authIntent = Intent(this, AutofillAuthActivity::class.java).apply {
                 action = "${packageName}.AUTOFILL_AUTH"
@@ -49,7 +55,8 @@ class KeyNodeAutofillService : AutofillService() {
             createSaveInfo(fields)?.let(responseBuilder::setSaveInfo)
             val response = responseBuilder.build()
             callback.onSuccess(response)
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.e(AUTOFILL_LOG_TAG, "Unable to prepare fill response", error)
             callback.onFailure("Не удалось подготовить автозаполнение")
         }
     }
@@ -65,7 +72,8 @@ class KeyNodeAutofillService : AutofillService() {
             } ?: throw IllegalStateException("Поля логина и пароля не распознаны")
             val (fields, structure) = parsedContext
             val captured = AutofillStructureParser.readValues(structure, fields)
-                ?: throw IllegalStateException("Не удалось получить заполненные логин и пароль")
+                ?: throw IllegalStateException("Не удалось получить заполненный пароль")
+            Log.i(AUTOFILL_LOG_TAG, "Save request captured for package=${fields.packageName}, username=${captured.username.isNotBlank()}")
 
             val site = fields.webDomain?.let { "https://$it" } ?: "package:${fields.packageName}"
             val title = if (fields.webDomain != null) fields.webDomain else {
@@ -103,7 +111,8 @@ class KeyNodeAutofillService : AutofillService() {
             }
             startActivity(saveIntent)
             callback.onSuccess()
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.e(AUTOFILL_LOG_TAG, "Unable to handle save request", error)
             callback.onFailure("Не удалось сохранить учётные данные в KeyNode")
         }
     }
@@ -117,6 +126,12 @@ class KeyNodeAutofillService : AutofillService() {
                 arrayOf(usernameId, passwordId)
             ).setDescription("Сохранить логин и пароль в KeyNode после подтверждения Android")
                 .build()
-        } else null
+        } else {
+            SaveInfo.Builder(
+                SaveInfo.SAVE_DATA_TYPE_PASSWORD,
+                arrayOf(passwordId)
+            ).setDescription("Сохранить пароль в KeyNode после подтверждения Android")
+                .build()
+        }
     }
 }

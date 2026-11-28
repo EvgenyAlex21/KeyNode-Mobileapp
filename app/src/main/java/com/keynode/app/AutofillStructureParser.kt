@@ -91,7 +91,9 @@ internal object AutofillStructureParser {
 
     /** Read only text values attached to the IDs selected by parse(). */
     fun readValues(structure: AssistStructure, fields: AutofillFormFields): CapturedValues? {
-        val usernameId = fields.usernameId ?: return null
+        // Some apps expose a password field without a separately identifiable username field.
+        // A blank username is valid in KeyNode; rejecting it here prevented the save prompt.
+        val usernameId = fields.usernameId
         val passwordId = fields.passwordId ?: return null
         var username: String? = null
         var password: String? = null
@@ -99,7 +101,7 @@ internal object AutofillStructureParser {
         fun visit(node: AssistStructure.ViewNode) {
             val id = node.autofillId
             val value = node.autofillValue?.takeIf { it.isText }?.textValue?.toString()
-            if (id == usernameId && value != null) username = value
+            if (usernameId != null && id == usernameId && value != null) username = value
             if (id == passwordId && value != null) password = value
             for (index in 0 until node.childCount) visit(node.getChildAt(index))
         }
@@ -108,7 +110,7 @@ internal object AutofillStructureParser {
         }
         val user = username?.trim().orEmpty()
         val pass = password.orEmpty()
-        if (user.isBlank() || pass.isEmpty() || pass.length > 32_767 || user.length > 32_767) return null
+        if (pass.isEmpty() || pass.length > 32_767 || user.length > 32_767) return null
         return CapturedValues(user, pass)
     }
 }

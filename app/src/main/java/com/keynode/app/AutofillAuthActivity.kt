@@ -38,6 +38,8 @@ class AutofillAuthActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Autofill screens may temporarily render usernames, passwords and recovery prompts.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         val structure = assistStructureFromIntent() ?: return cancel("Не удалось определить поля формы")
         fields = AutofillStructureParser.parse(structure) ?: return cancel("Форма не распознана как форма входа")
@@ -246,14 +248,21 @@ class AutofillAuthActivity : FragmentActivity() {
 
     private fun buildFillResponse(entries: List<Entry>): FillResponse {
         val response = FillResponse.Builder()
-        if (fields.usernameId != null && fields.passwordId != null) {
-            response.setSaveInfo(
+        val passwordId = fields.passwordId
+        if (passwordId != null) {
+            val usernameId = fields.usernameId
+            val saveInfo = if (usernameId != null) {
                 android.service.autofill.SaveInfo.Builder(
                     android.service.autofill.SaveInfo.SAVE_DATA_TYPE_USERNAME or android.service.autofill.SaveInfo.SAVE_DATA_TYPE_PASSWORD,
-                    arrayOf(fields.usernameId, fields.passwordId)
-                ).setDescription("Сохранить логин и пароль в KeyNode после подтверждения Android")
-                    .build()
-            )
+                    arrayOf(usernameId, passwordId)
+                ).setDescription("Сохранить логин и пароль в KeyNode после подтверждения Android").build()
+            } else {
+                android.service.autofill.SaveInfo.Builder(
+                    android.service.autofill.SaveInfo.SAVE_DATA_TYPE_PASSWORD,
+                    arrayOf(passwordId)
+                ).setDescription("Сохранить пароль в KeyNode после подтверждения Android").build()
+            }
+            response.setSaveInfo(saveInfo)
         }
         entries.take(50).forEach { entry ->
             if (entry.password.isEmpty()) return@forEach

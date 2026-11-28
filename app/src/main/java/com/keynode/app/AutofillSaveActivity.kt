@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
 import android.view.WindowManager
+import android.util.Log
 import android.widget.EditText
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
@@ -38,6 +39,8 @@ class AutofillSaveActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Autofill screens may temporarily render usernames, passwords and recovery prompts.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         profile = intent.getStringExtra(EXTRA_PROFILE)?.let(ProfileAuth::normalizeProfile)
             ?: return cancel("Профиль не указан")
         if (prefs.getStringSet("profiles", emptySet())?.contains(profile) != true ||
@@ -48,8 +51,9 @@ class AutofillSaveActivity : FragmentActivity() {
         username = intent.getStringExtra(EXTRA_USERNAME).orEmpty().take(512)
         password = intent.getStringExtra(EXTRA_PASSWORD).orEmpty().take(4096)
         sourcePackage = intent.getStringExtra(EXTRA_SOURCE_PACKAGE).orEmpty().take(255)
-        if (title.isBlank() || site.isBlank() || username.isBlank() || password.isBlank() || sourcePackage.isBlank()) {
-            return cancel("Полученные данные неполные; запись не сохранена")
+        if (title.isBlank() || site.isBlank() || password.isBlank() || sourcePackage.isBlank()) {
+            Log.w("KeyNodeAutofill", "Save activity received incomplete metadata")
+            return cancel("Не удалось получить обязательные данные; запись не сохранена")
         }
         val lockedUntil = prefs.getLong(prefKey("locked_until"), 0L)
         if (System.currentTimeMillis() < lockedUntil) return cancel("KeyNode временно заблокирован. Сохранение отменено.")
@@ -62,6 +66,7 @@ class AutofillSaveActivity : FragmentActivity() {
         if (savedFingerprint != null && savedFingerprint != sourceFingerprint) {
             return cancel("Подпись приложения изменилась. Сначала подтвердите источник через обычное автозаполнение KeyNode.")
         }
+        Log.i("KeyNodeAutofill", "Save confirmation opened for package=$sourcePackage; username=${username.isNotBlank()}")
         showSaveConfirmation(savedFingerprint)
     }
 
@@ -75,7 +80,7 @@ class AutofillSaveActivity : FragmentActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Сохранить пароль в KeyNode?")
-            .setMessage("Приложение: $sourcePackage\nСайт / пакет: $site\nНазвание: $title\nЛогин: $username\nПароль: ••••••••••\n\n$signer\nПодтвердите сохранение и затем доступ к ключу хранилища.")
+            .setMessage("Приложение: $sourcePackage\nСайт / пакет: $site\nНазвание: $title\nЛогин: ${username.ifBlank { "не указан" }}\nПароль: ••••••••••\n\n$signer\nПодтвердите сохранение и затем доступ к ключу хранилища.")
             .setPositiveButton("Продолжить") { _, _ -> authenticateAndSave() }
             .setNegativeButton("Не сохранять") { _, _ -> cancel(null) }
             .setOnCancelListener { if (!isFinishing) cancel(null) }
@@ -205,7 +210,7 @@ class AutofillSaveActivity : FragmentActivity() {
                 vault.closeAndClear()
             }
             prefs.edit().putString(prefKey("autofill_cert_${Vault.profileToken(sourcePackage)}"), sourceFingerprint).apply()
-            Toast.makeText(this, "Логин сохранён в KeyNode", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, if (username.isBlank()) "Пароль сохранён в KeyNode" else "Учётные данные сохранены в KeyNode", Toast.LENGTH_LONG).show()
             clearSensitiveExtras()
             finish()
         } catch (_: Exception) {
