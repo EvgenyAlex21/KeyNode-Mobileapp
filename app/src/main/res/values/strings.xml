@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">KeyNode</string>
-    <string name="autofill_service_description">KeyNode. Автозаполнение пока находится в разработке и не выдаёт пароли.</string>
+    <string name="autofill_service_description">KeyNode. Защищённое автозаполнение логинов и паролей с подтверждением пользователя.</string>
 </resources>

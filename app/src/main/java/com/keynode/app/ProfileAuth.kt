@@ -2,6 +2,7 @@ package com.keynode.app
 
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.Base64
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
@@ -50,5 +51,5 @@ object ProfileAuth {
         }
     }
 
-    fun normalizeProfile(name: String): String = name.trim().lowercase()
+    fun normalizeProfile(name: String): String = name.trim().lowercase(Locale.ROOT)
 }

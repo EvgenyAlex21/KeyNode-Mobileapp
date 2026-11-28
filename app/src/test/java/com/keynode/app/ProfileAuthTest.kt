@@ -14,6 +14,11 @@ class ProfileAuthTest {
     }
 
     @Test
+    fun profileNormalizationIsIndependentOfDeviceLocale() {
+        assertTrue(ProfileAuth.normalizeProfile("IUser") == "iuser")
+    }
+
+    @Test
     fun legacyVerifierRemainsReadableAndCanBeUpgraded() {
         val salt = ProfileAuth.newSalt()
         val legacyHash = ProfileAuth.hashSecret("1357", salt, iterations = 210_000)

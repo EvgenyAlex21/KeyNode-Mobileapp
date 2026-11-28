@@ -13,6 +13,11 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity
+            android:name=".AutofillAuthActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <activity
             android:name=".MainActivity"
             android:exported="true"
             android:windowSoftInputMode="adjustResize">
@@ -21,8 +26,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- Registered for future authenticated Autofill implementation. The current
-             service deliberately returns no credentials until its auth round-trip is complete. -->
+        <!-- Every response is gated by AutofillAuthActivity (PIN or biometric confirmation). -->
         <service
             android:name=".KeyNodeAutofillService"
             android:permission="android.permission.BIND_AUTOFILL_SERVICE"

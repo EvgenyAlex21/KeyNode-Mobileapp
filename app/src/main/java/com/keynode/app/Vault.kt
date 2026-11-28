@@ -8,6 +8,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -68,7 +69,7 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
             }
         }
         // Stored values are ciphertext; sort only after decrypting the labels.
-        return result.sortedBy { it.title.lowercase() }
+        return result.sortedBy { it.title.lowercase(Locale.ROOT) }
     }
 
     override fun save(entry: Entry) {
@@ -210,7 +211,7 @@ class Vault(context: Context, profileId: String) : SQLiteOpenHelper(
 
         internal fun profileToken(profileId: String): String = MessageDigest
             .getInstance("SHA-256")
-            .digest(profileId.trim().lowercase().toByteArray(Charsets.UTF_8))
+            .digest(profileId.trim().lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8))
             .take(16)
             .joinToString("") { "%02x".format(it) }
     }

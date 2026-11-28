@@ -153,6 +153,12 @@ fun KeyNodeApp() {
     var currentVault by remember { mutableStateOf<VaultRepository?>(null) }
     var showRecoveryInput by remember { mutableStateOf(false) }
 
+    fun findExistingProfile(name: String): String? {
+        val entered = name.trim()
+        val normalized = ProfileAuth.normalizeProfile(entered)
+        return profiles.firstOrNull { it == normalized }
+            ?: profiles.firstOrNull { it.equals(entered, ignoreCase = true) }
+    }
     fun profileKey(p: String, key: String): String = "${Vault.profileToken(p)}.$key"
     fun readProfilePref(p: String, key: String, default: String = ""): String =
         prefs.getString(profileKey(p, key), default) ?: default
@@ -180,6 +186,8 @@ fun KeyNodeApp() {
         pin = ""
         biometricAttempted = false
         setLong(p, "last_unlock", System.currentTimeMillis())
+        // Autofill can only use the most recently unlocked profile; it never guesses between accounts.
+        prefs.edit().putString("last_profile", p).apply()
     }
     fun lockVault() {
         unlocked = false
@@ -309,7 +317,7 @@ fun KeyNodeApp() {
     fun registerProfile() {
         val normalized = ProfileAuth.normalizeProfile(account)
         if (normalized.length < 3) { error = "Логин должен содержать не менее 3 символов"; return }
-        if (normalized in profiles) { error = "Профиль с таким логином уже существует"; return }
+        if (findExistingProfile(account) != null) { error = "Профиль с таким логином уже существует"; return }
         if (pin.length !in 4..8 || pin.any { !it.isDigit() }) { error = "PIN должен содержать 4–8 цифр"; return }
         if (pin != repeatPin) { error = "PIN-коды не совпадают"; return }
         if (recoveryCode.trim().length < 8) { error = "Секретный код должен содержать не менее 8 символов"; return }
@@ -330,8 +338,8 @@ fun KeyNodeApp() {
     }
 
     fun loginWithPin() {
-        val normalized = ProfileAuth.normalizeProfile(account)
-        if (normalized !in profiles) { error = "Профиль не найден"; return }
+        val normalized = findExistingProfile(account)
+        if (normalized == null) { error = "Профиль не найден"; return }
         profile = normalized
         val until = readLong(normalized, "locked_until")
         lockedUntil = until
@@ -372,8 +380,8 @@ fun KeyNodeApp() {
     }
 
     fun verifyRecovery() {
-        val normalized = ProfileAuth.normalizeProfile(account)
-        if (normalized !in profiles) { error = "Профиль не найден"; return }
+        val normalized = findExistingProfile(account)
+        if (normalized == null) { error = "Профиль не найден"; return }
         val recoveryIterations = readProfilePref(normalized, "recovery_iterations", "210000").toIntOrNull() ?: 210000
         val valid = ProfileAuth.matches(
             recoveryCode,
@@ -417,7 +425,7 @@ fun KeyNodeApp() {
             when {
                 !unlocked -> AuthContent(
                     screen = authScreen,
-                    account = account, onAccount = { account = it; val candidate = ProfileAuth.normalizeProfile(it); if (candidate in profiles) { profile = candidate; biometricAttempted = false }; error = "" },
+                    account = account, onAccount = { account = it; profile = findExistingProfile(it).orEmpty(); biometricAttempted = false; error = "" },
                     pin = pin, onPin = { pin = it.filter(Char::isDigit).take(8); error = "" },
                     repeatPin = repeatPin, onRepeatPin = { repeatPin = it.filter(Char::isDigit).take(8) },
                     recovery = recoveryCode, onRecovery = { recoveryCode = it; error = "" },
@@ -850,8 +858,9 @@ private fun SettingsContent(
             OutlinedButton(onClick = onImport, Modifier.fillMaxWidth()) { Text("Импортировать XLSX / KBX") }
         }
         SettingsCard("Автозаполнение") {
-            Text("Системная служба пока не выдаёт пароли: сначала нужно завершить отдельный защищённый поток подтверждения. Включение службы не включит автоподстановку.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedButton(onClick = onAutofillSettings, Modifier.fillMaxWidth()) { Text("Настройки автозаполнения Android") }
+            Text("KeyNode может предложить сохранённые логины и пароли через системный Autofill Android. Перед выдачей данных нужно подтвердить источник, а затем пройти биометрию или ввести PIN.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Для сайтов используется точное совпадение домена, для приложений — точное совпадение package ID. Поддомены и похожие адреса автоматически не считаются совпадением. Связь сайта и приложения через Digital Asset Links пока не проверяется: перед каждым заполнением проверьте показанные домен и package ID.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = onAutofillSettings, Modifier.fillMaxWidth()) { Text("Включить KeyNode в настройках Android") }
         }
         SettingsCard("Сеанс") {
             OutlinedButton(onClick = onLock, Modifier.fillMaxWidth()) { Icon(Icons.Default.Lock, null); Spacer(Modifier.width(8.dp)); Text("Заблокировать и выйти") }

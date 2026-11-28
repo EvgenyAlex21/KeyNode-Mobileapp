@@ -1,26 +1,57 @@
 package com.keynode.app
 
+import android.app.PendingIntent
+import android.content.Intent
+import android.os.Build
+import android.os.CancellationSignal
 import android.service.autofill.AutofillService
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
 import android.service.autofill.SaveCallback
+import android.service.autofill.SaveInfo
 import android.service.autofill.SaveRequest
-import android.os.CancellationSignal
+import android.widget.RemoteViews
 
-/**
- * Correctly registered Android Autofill endpoint. It intentionally returns no credentials
- * until the authenticated activity round-trip (PIN/biometric confirmation and one-time
- * dataset delivery) is implemented. Returning a password here without that flow would
- * expose secrets to any requesting form while the vault is locked.
- */
+/** Supplies credentials only through an Android-authenticated Autofill response. */
 class KeyNodeAutofillService : AutofillService() {
     override fun onFillRequest(
         request: FillRequest,
         cancellationSignal: CancellationSignal,
         callback: FillCallback
     ) {
-        callback.onSuccess(null as FillResponse?)
+        if (cancellationSignal.isCanceled) {
+            callback.onSuccess(null as FillResponse?)
+            return
+        }
+        try {
+            val structure = request.fillContexts.lastOrNull()?.structure
+            val fields = structure?.let(AutofillStructureParser::parse)
+            val ids = fields?.ids().orEmpty()
+            if (fields == null || ids.isEmpty()) {
+                callback.onSuccess(null as FillResponse?)
+                return
+            }
+
+            val authIntent = Intent(this, AutofillAuthActivity::class.java).apply {
+                action = "${packageName}.AUTOFILL_AUTH"
+            }
+            // The Android Autofill framework adds its authentication arguments to this Intent.
+            val flags = PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_ONE_SHOT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val requestCode = System.nanoTime().toInt()
+            val pendingIntent = PendingIntent.getActivity(this, requestCode, authIntent, flags)
+            val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
+                setTextViewText(android.R.id.text1, "KeyNode · Подтвердить и выбрать пароль")
+            }
+            val responseBuilder = FillResponse.Builder()
+                .setAuthentication(ids, pendingIntent.intentSender, presentation)
+            createSaveInfo(fields)?.let(responseBuilder::setSaveInfo)
+            val response = responseBuilder.build()
+            callback.onSuccess(response)
+        } catch (_: Exception) {
+            callback.onFailure("Не удалось подготовить автозаполнение")
+        }
     }
 
     override fun onSaveRequest(
@@ -28,7 +59,72 @@ class KeyNodeAutofillService : AutofillService() {
         cancellationSignal: CancellationSignal,
         callback: SaveCallback
     ) {
-        // Report the capability as unavailable rather than claiming that data was saved.
-        callback.onFailure("Сохранение паролей через Autofill пока не поддерживается")
+        if (cancellationSignal.isCanceled) {
+            callback.onFailure("Сохранение отменено")
+            return
+        }
+        try {
+            val parsedContext = request.fillContexts.asReversed().firstNotNullOfOrNull { fillContext ->
+                val contextStructure = fillContext.structure
+                AutofillStructureParser.parse(contextStructure)?.let { it to contextStructure }
+            } ?: throw IllegalStateException("Поля логина и пароля не распознаны")
+            val (fields, structure) = parsedContext
+            val captured = AutofillStructureParser.readValues(structure, fields)
+                ?: throw IllegalStateException("Не удалось получить заполненные логин и пароль")
+
+            val site = fields.webDomain?.let { "https://$it" } ?: "package:${fields.packageName}"
+            val title = if (fields.webDomain != null) fields.webDomain else {
+                runCatching {
+                    packageManager.getApplicationLabel(packageManager.getApplicationInfo(fields.packageName, 0)).toString()
+                }.getOrDefault(fields.packageName)
+            }
+
+            val prefs = getSharedPreferences("keynode_profiles", MODE_PRIVATE)
+            val profile = prefs.getString("last_profile", null)?.let(ProfileAuth::normalizeProfile)
+                ?: throw IllegalStateException("Сначала откройте профиль KeyNode")
+            if (prefs.getStringSet("profiles", emptySet())?.contains(profile) != true) {
+                throw IllegalStateException("Профиль KeyNode не найден")
+            }
+            val signatureKey = "${Vault.profileToken(profile)}.autofill_cert_${Vault.profileToken(fields.packageName)}"
+            val pinnedSignature = prefs.getString(signatureKey, null)
+            if (pinnedSignature != null) {
+                val signature = AppSignatureFingerprint.forInstalledPackage(this, fields.packageName)
+                if (pinnedSignature != signature) {
+                    throw SecurityException("Подпись приложения изменилась; сначала подтвердите новый источник в KeyNode")
+                }
+            }
+            // A system save prompt authorizes saving the credentials, but does not silently
+            // establish trust in the app signer. Signer pinning requires the explicit
+            // origin-confirmation step in AutofillAuthActivity.
+
+            val vault = Vault(this, profile)
+            try {
+                val existing = vault.list().firstOrNull {
+                    it.site.equals(site, ignoreCase = true) && it.username == captured.username
+                }
+                if (existing != null) {
+                    vault.save(existing.copy(title = title, password = captured.password))
+                } else {
+                    vault.save(Entry(title = title, site = site, username = captured.username, password = captured.password))
+                }
+            } finally {
+                vault.close()
+            }
+            callback.onSuccess()
+        } catch (_: Exception) {
+            callback.onFailure("Не удалось сохранить учётные данные в KeyNode")
+        }
+    }
+
+    private fun createSaveInfo(fields: AutofillFormFields): SaveInfo? {
+        val passwordId = fields.passwordId ?: return null
+        val usernameId = fields.usernameId
+        return if (usernameId != null) {
+            SaveInfo.Builder(
+                SaveInfo.SAVE_DATA_TYPE_USERNAME or SaveInfo.SAVE_DATA_TYPE_PASSWORD,
+                arrayOf(usernameId, passwordId)
+            ).setDescription("Сохранить логин и пароль в KeyNode после подтверждения Android")
+                .build()
+        } else null
     }
 }
