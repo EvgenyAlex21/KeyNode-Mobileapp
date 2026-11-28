@@ -22,7 +22,7 @@ import java.util.Base64
 import java.util.Locale
 
 /** Plaintext archive format that is always wrapped by EncryptedBackup before it is written to disk. */
-internal object VaultBackupArchive {
+object VaultBackupArchive {
     private class WipingByteArrayOutputStream : ByteArrayOutputStream() {
         fun clearSensitive() { buf.fill(0); reset() }
     }

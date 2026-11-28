@@ -37,7 +37,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
-        db.execSQL("PRAGMA secure_delete=ON")
+        db.rawQuery("PRAGMA secure_delete=ON", null).use { cursor -> cursor.moveToFirst() }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -279,7 +279,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
                     val written = AttachmentFileCrypto.encrypt(
                         ByteArrayInputStream(it.bytes), output, getOrCreateKey(), attachmentAad(id), MAX_ATTACHMENT_BYTES
                     )
-                    require(written == it.bytes.size) { "Размер вложения изменился при восстановлении" }
+                    require(written == it.bytes.size.toLong()) { "Размер вложения изменился при восстановлении" }
                 }
                 newFiles += id
                 id
@@ -328,7 +328,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
                     val id = UUID.randomUUID().toString()
                     db.execSQL(
                         "INSERT INTO passkeys(id,rp_id,credential_id,user_handle,user_name,display_name,private_key,public_key,created_at,sign_count) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        arrayOf(id, encrypt(key.rpId), encrypt(key.credentialId), encrypt(key.userHandle), encrypt(key.userName),
+                        arrayOf<Any>(id, encrypt(key.rpId), encrypt(key.credentialId), encrypt(key.userHandle), encrypt(key.userName),
                             encrypt(key.displayName), encrypt(Base64.encodeToString(key.privateKeyPkcs8, Base64.NO_WRAP)),
                             encrypt(Base64.encodeToString(key.publicKeySpki, Base64.NO_WRAP)), key.createdAt, key.signCount)
                     )
@@ -339,7 +339,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
                     val id = stagedAttachmentIds[index]
                     db.execSQL(
                         "INSERT INTO attachments(id,entry_id,file_name,mime_type,byte_size) VALUES(?,?,?,?,?)",
-                        arrayOf(id, entryId, encrypt(attachment.fileName), encrypt(attachment.mimeType), attachment.bytes.size)
+                        arrayOf<Any>(id, entryId, encrypt(attachment.fileName), encrypt(attachment.mimeType), attachment.bytes.size)
                     )
                 }
                 db.setTransactionSuccessful()
@@ -374,7 +374,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
             require(currentTotal + written <= MAX_TOTAL_ATTACHMENT_BYTES) { "Достигнут общий лимит вложений 100 МБ" }
             writableDatabase.execSQL(
                 "INSERT INTO attachments(id,entry_id,file_name,mime_type,byte_size) VALUES(?,?,?,?,?)",
-                arrayOf(id, entryId, encrypt(cleanName), encrypt(cleanMime), written)
+                arrayOf<Any>(id, entryId, encrypt(cleanName), encrypt(cleanMime), written)
             )
             return AttachmentInfo(id, entryId, cleanName, cleanMime, written)
         } catch (t: Throwable) {
@@ -427,7 +427,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         val id = passkey.id.ifBlank { UUID.randomUUID().toString() }
         writableDatabase.execSQL(
             "INSERT OR REPLACE INTO passkeys(id,rp_id,credential_id,user_handle,user_name,display_name,private_key,public_key,created_at,sign_count) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            arrayOf(id, encrypt(passkey.rpId), encrypt(passkey.credentialId), encrypt(passkey.userHandle), encrypt(passkey.userName),
+            arrayOf<Any>(id, encrypt(passkey.rpId), encrypt(passkey.credentialId), encrypt(passkey.userHandle), encrypt(passkey.userName),
                 encrypt(passkey.displayName), encrypt(Base64.encodeToString(passkey.privateKeyPkcs8, Base64.NO_WRAP)), encrypt(Base64.encodeToString(passkey.publicKeySpki, Base64.NO_WRAP)), passkey.createdAt, passkey.signCount)
         )
         return passkey.copy(id = id, privateKeyPkcs8 = passkey.privateKeyPkcs8.clone(), publicKeySpki = passkey.publicKeySpki.clone())

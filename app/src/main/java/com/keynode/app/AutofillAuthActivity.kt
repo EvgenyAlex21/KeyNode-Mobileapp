@@ -14,7 +14,7 @@ import android.app.AlertDialog
 import android.service.autofill.Dataset
 import android.service.autofill.FillResponse
 import android.widget.RemoteViews
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -26,7 +26,7 @@ import java.util.concurrent.Executor
 import javax.crypto.Cipher
 
 /** Separate, secure Activity used by Android's Autofill authentication PendingIntent. */
-class AutofillAuthActivity : ComponentActivity() {
+class AutofillAuthActivity : FragmentActivity() {
     private lateinit var fields: AutofillFormFields
     private lateinit var profile: String
     private val profilePrefs by lazy { getSharedPreferences("keynode_profiles", MODE_PRIVATE) }
@@ -38,7 +38,6 @@ class AutofillAuthActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
 
         val structure = assistStructureFromIntent() ?: return cancel("Не удалось определить поля формы")
         fields = AutofillStructureParser.parse(structure) ?: return cancel("Форма не распознана как форма входа")

@@ -5,7 +5,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -26,13 +26,12 @@ import java.util.concurrent.Executor
 /** Runs the selected Credential Manager operation. A fresh BIOMETRIC_STRONG prompt unlocks
  * the profile DEK via an auth-per-use Keystore Cipher before private keys can be accessed.
  */
-class PasskeyFlowActivity : ComponentActivity() {
+class PasskeyFlowActivity : FragmentActivity() {
     private var activeProfile: String = ""
     private var operationFinished = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         if (android.os.Build.VERSION.SDK_INT < 34) return cancel("Passkeys доступны на Android 14 и новее")
         when (intent.action) {
             KeyNodeCredentialProviderService.ACTION_CREATE -> beginCreate()

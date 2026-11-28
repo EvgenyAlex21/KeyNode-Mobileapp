@@ -8,7 +8,7 @@ import android.text.InputType
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -24,7 +24,7 @@ import javax.crypto.Cipher
  * The service never writes plaintext credentials directly to the vault: this Activity requires
  * explicit source confirmation and then unwraps the DEK with PIN or an auth-per-use biometric key.
  */
-class AutofillSaveActivity : ComponentActivity() {
+class AutofillSaveActivity : FragmentActivity() {
     private lateinit var profile: String
     private lateinit var title: String
     private lateinit var site: String
@@ -38,7 +38,6 @@ class AutofillSaveActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         profile = intent.getStringExtra(EXTRA_PROFILE)?.let(ProfileAuth::normalizeProfile)
             ?: return cancel("Профиль не указан")
         if (prefs.getStringSet("profiles", emptySet())?.contains(profile) != true ||

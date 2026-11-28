@@ -56,13 +56,8 @@ class KeyNodeAutofillService : AutofillService() {
 
     override fun onSaveRequest(
         request: SaveRequest,
-        cancellationSignal: CancellationSignal,
         callback: SaveCallback
     ) {
-        if (cancellationSignal.isCanceled) {
-            callback.onFailure("Сохранение отменено")
-            return
-        }
         try {
             val parsedContext = request.fillContexts.asReversed().firstNotNullOfOrNull { fillContext ->
                 val contextStructure = fillContext.structure
