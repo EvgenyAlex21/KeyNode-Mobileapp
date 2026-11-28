@@ -164,6 +164,7 @@ fun KeyNodeApp() {
     var editing by remember { mutableStateOf<Entry?>(null) }
     var selected by remember { mutableStateOf<Entry?>(null) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var showWipeDialog by remember { mutableStateOf(false) }
     var showImportPasswordDialog by remember { mutableStateOf(false) }
     var exportPassword by remember { mutableStateOf("") }
     var importPassword by remember { mutableStateOf("") }
@@ -886,15 +887,28 @@ fun KeyNodeApp() {
                     onManagePasskeys = { passkeys = currentVault?.listPasskeySummaries().orEmpty(); page = Page.PASSKEYS },
                     onEnablePasskeys = {
                         runCatching {
-                            val providerIntent = if (Build.VERSION.SDK_INT >= 35) {
-                                Intent("android.settings.CREDENTIAL_PROVIDER").setData(Uri.parse("package:${context.packageName}"))
-                            } else Intent(Settings.ACTION_SETTINGS)
-                            context.startActivity(providerIntent)
-                            if (Build.VERSION.SDK_INT < 35) notice = "Откройте Пароли и аккаунты → Поставщики учётных данных → KeyNode и включите его."
-                        }.onFailure { notice = "Не удалось открыть настройки поставщиков учётных данных" }
+                            val intents = buildList {
+                                if (Build.VERSION.SDK_INT >= 34) {
+                                    add(Intent("android.settings.CREDENTIAL_PROVIDER").setData(Uri.parse("package:${context.packageName}")))
+                                }
+                                add(Intent(Settings.ACTION_SYNC_SETTINGS))
+                                add(Intent(Settings.ACTION_SETTINGS))
+                            }
+                            var launched = false
+                            for (intent in intents) {
+                                if (intent.resolveActivity(context.packageManager) != null) {
+                                    context.startActivity(intent)
+                                    launched = true
+                                    break
+                                }
+                            }
+                            if (!launched) error("Нет доступного экрана настроек")
+                            notice = "В системных настройках включите KeyNode как поставщика учётных данных / Passkeys (раздел «Пароли и аккаунты» или «Пользователи и аккаунты»)."
+                        }.onFailure { notice = "Не удалось открыть настройки поставщиков учётных данных: ${it.message}" }
                     },
                     onBack = { page = Page.VAULT },
                     onLock = ::lockVault,
+                    onWipe = { showWipeDialog = true },
                     onChangePin = { credentialChange = "pin"; currentCredential = ""; newCredential = ""; repeatCredential = "" },
                     onChangeRecovery = { credentialChange = "recovery"; currentCredential = ""; newCredential = ""; repeatCredential = "" }
                 )
@@ -1042,31 +1056,133 @@ fun KeyNodeApp() {
 
             if (showExportDialog) {
                 AlertDialog(
-                    onDismissRequest = { showExportDialog = false },
-                    title = { Text("Экспорт данных") },
+                    onDismissRequest = { if (!backupBusy) showExportDialog = false },
+                    title = { Text("Экспорт данных", fontWeight = FontWeight.SemiBold) },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Открытый Excel-файл можно прочитать без KeyNode. Используйте его только в безопасном месте.")
-                            OutlinedTextField(exportPassword, { exportPassword = it }, label = { Text("Пароль для .kbx (не менее 10 символов)") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
-                            Text("Зашифрованная копия .kbx использует пароль и AES-256-GCM; её можно перенести на другое устройство.", style = MaterialTheme.typography.bodySmall)
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text(
+                                "Выберите формат резервной копии. Рекомендуется зашифрованный .kbx — он сохраняет записи, папки, коллекции, Passkeys и вложения.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedTextField(
+                                exportPassword,
+                                { exportPassword = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("Пароль для .kbx (не менее 10 символов)") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                enabled = !backupBusy
+                            )
+                            Text(
+                                "Excel (.xlsx) создаёт открытую таблицу без шифрования — используйте только при необходимости и храните отдельно.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (backupBusy) {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                                Text("Создание копии…", style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     },
                     confirmButton = {
-                        Column(horizontalAlignment = Alignment.End) {
-                            TextButton(onClick = {
-                                showExportDialog = false
-                                plainExportLauncher.launch("KeyNode-export.xlsx")
-                            }) { Text("Экспортировать Excel (без шифрования)") }
-                            TextButton(onClick = {
-                                if (exportPassword.length < 10) notice = "Пароль резервной копии должен содержать не менее 10 символов"
-                                else {
-                                    showExportDialog = false
-                                    encryptedExportLauncher.launch("KeyNode-backup.kbx")
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Button(
+                                enabled = !backupBusy,
+                                onClick = {
+                                    if (exportPassword.length < 10) {
+                                        notice = "Пароль резервной копии должен содержать не менее 10 символов"
+                                    } else {
+                                        showExportDialog = false
+                                        encryptedExportLauncher.launch("KeyNode-backup.kbx")
+                                    }
                                 }
-                            }) { Text("Экспортировать .kbx (AES-256-GCM)") }
+                            ) { Text("Экспортировать .kbx") }
+                            OutlinedButton(
+                                enabled = !backupBusy,
+                                onClick = {
+                                    showExportDialog = false
+                                    plainExportLauncher.launch("KeyNode-export.xlsx")
+                                }
+                            ) { Text("Экспортировать Excel") }
                         }
                     },
-                    dismissButton = { TextButton(onClick = { showExportDialog = false }) { Text("Отмена") } }
+                    dismissButton = {
+                        TextButton(enabled = !backupBusy, onClick = { showExportDialog = false }) { Text("Отмена") }
+                    }
+                )
+            }
+            if (showWipeDialog) {
+                AlertDialog(
+                    onDismissRequest = { showWipeDialog = false },
+                    title = { Text("Удалить все данные?", fontWeight = FontWeight.SemiBold) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                "Будут безвозвратно удалены: база паролей, вложения, Passkeys, ключи профиля и настройки текущего аккаунта на этом устройстве.",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                "Если у вас нет резервной копии .kbx, восстановить данные будет невозможно.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                showWipeDialog = false
+                                runCatching {
+                                    val p = profile
+                                    val normalized = ProfileAuth.normalizeProfile(p)
+                                    currentVault?.closeAndClear()
+                                    currentVault = null
+                                    VaultSession.clear()
+                                    val token = Vault.profileToken(normalized)
+                                    context.deleteDatabase("vault_${token}.db")
+                                    context.getDatabasePath("vault_${token}.db")?.let { db ->
+                                        runCatching { db.delete() }
+                                        runCatching { File(db.path + "-journal").delete() }
+                                        runCatching { File(db.path + "-wal").delete() }
+                                        runCatching { File(db.path + "-shm").delete() }
+                                    }
+                                    // Attachments directory
+                                    runCatching {
+                                        File(context.filesDir, "keynode/attachments/$token").deleteRecursively()
+                                    }
+                                    ProfileKeyProtection.wipeProfile(context, normalized)
+                                    val editor = prefs.edit()
+                                    val remaining = (prefs.getStringSet("profiles", emptySet()) ?: emptySet())
+                                        .filter { ProfileAuth.normalizeProfile(it) != normalized }
+                                        .toSet()
+                                    editor.putStringSet("profiles", remaining)
+                                    val last = prefs.getString("last_profile", null)
+                                    if (last != null && ProfileAuth.normalizeProfile(last) == normalized) {
+                                        editor.remove("last_profile")
+                                    }
+                                    editor.apply()
+                                    profiles = remaining
+                                    entries = emptyList()
+                                    folders = emptyList()
+                                    collections = emptyList()
+                                    passkeys = emptyList()
+                                    selected = null
+                                    unlocked = false
+                                    profile = remaining.firstOrNull().orEmpty()
+                                    pin = ""
+                                    authScreen = if (remaining.isEmpty()) AuthScreen.REGISTER else AuthScreen.LOGIN
+                                    page = Page.VAULT
+                                    notice = "Все данные профиля удалены с устройства."
+                                }.onFailure { notice = it.message ?: "Не удалось удалить данные" }
+                            },
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                        ) { Text("Удалить безвозвратно") }
+                    },
+                    dismissButton = { TextButton(onClick = { showWipeDialog = false }) { Text("Отмена") } }
                 )
             }
             if (credentialChange.isNotBlank()) {
@@ -1075,9 +1191,36 @@ fun KeyNodeApp() {
                     title = { Text(if (credentialChange == "pin") "Сменить PIN" else "Сменить секретный код") },
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                            OutlinedTextField(currentCredential, { currentCredential = it }, Modifier.fillMaxWidth(), label = { Text("Текущий PIN профиля") }, singleLine = true, enabled = !authBusy, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
-                            OutlinedTextField(newCredential, { newCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it }, Modifier.fillMaxWidth(), label = { Text(if (credentialChange == "pin") "Новый PIN · 4–8 цифр" else "Новый секретный код · от 8 символов") }, singleLine = true, enabled = !authBusy, visualTransformation = PasswordVisualTransformation())
-                            OutlinedTextField(repeatCredential, { repeatCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it }, Modifier.fillMaxWidth(), label = { Text("Повторите новое значение") }, singleLine = true, enabled = !authBusy, visualTransformation = PasswordVisualTransformation())
+                            OutlinedTextField(
+                                currentCredential,
+                                { currentCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it },
+                                Modifier.fillMaxWidth(),
+                                label = { Text(if (credentialChange == "pin") "Текущий PIN профиля" else "Текущий PIN профиля") },
+                                singleLine = true,
+                                enabled = !authBusy,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                            )
+                            OutlinedTextField(
+                                newCredential,
+                                { newCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it },
+                                Modifier.fillMaxWidth(),
+                                label = { Text(if (credentialChange == "pin") "Новый PIN · 4–8 цифр" else "Новый секретный код · от 8 символов") },
+                                singleLine = true,
+                                enabled = !authBusy,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = if (credentialChange == "pin") KeyboardOptions(keyboardType = KeyboardType.NumberPassword) else KeyboardOptions.Default
+                            )
+                            OutlinedTextField(
+                                repeatCredential,
+                                { repeatCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it },
+                                Modifier.fillMaxWidth(),
+                                label = { Text("Повторите новое значение") },
+                                singleLine = true,
+                                enabled = !authBusy,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = if (credentialChange == "pin") KeyboardOptions(keyboardType = KeyboardType.NumberPassword) else KeyboardOptions.Default
+                            )
                             if (authBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
                     },
@@ -1149,8 +1292,26 @@ fun KeyNodeApp() {
                             pendingEncryptedImport = null
                         }
                     },
-                    title = { Text("Пароль резервной копии") },
-                    text = { OutlinedTextField(importPassword, { importPassword = it }, enabled = !backupBusy, label = { Text("Пароль .kbx") }, singleLine = true, visualTransformation = PasswordVisualTransformation()) },
+                    title = { Text("Импорт резервной копии", fontWeight = FontWeight.SemiBold) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                "Введите пароль, которым была защищена копия .kbx. Текущие данные профиля будут заменены содержи успешной расшифровки.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedTextField(
+                                importPassword,
+                                { importPassword = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !backupBusy,
+                                label = { Text("Пароль .kbx") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation()
+                            )
+                            if (backupBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                    },
                     confirmButton = {
                         TextButton(enabled = !backupBusy, onClick = {
                             val encrypted = pendingEncryptedImport?.clone() ?: run { notice = "Файл не выбран"; return@TextButton }
@@ -2411,7 +2572,7 @@ private fun SettingsContent(
     biometric: Boolean, biometricAvailable: Boolean, onBiometric: (Boolean) -> Unit,
     onExport: () -> Unit, onImport: () -> Unit, onAutofillSettings: () -> Unit,
     onManagePasskeys: () -> Unit, onEnablePasskeys: () -> Unit,
-    onBack: () -> Unit, onLock: () -> Unit,
+    onBack: () -> Unit, onLock: () -> Unit, onWipe: () -> Unit,
     onChangePin: () -> Unit, onChangeRecovery: () -> Unit
 ) {
     Scaffold(
@@ -2452,7 +2613,11 @@ private fun SettingsContent(
                         Text("Изменить PIN-код")
                     }
                     OutlinedButton(onClick = onChangeRecovery, modifier = Modifier.fillMaxWidth()) {
-                        Text("Изменить секретный код восстановления")
+                        Text(
+                            "Изменить секретный код восстановления",
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
             }
@@ -2460,19 +2625,32 @@ private fun SettingsContent(
             item {
                 SettingsCard("Автоблокировка", "Через какое время бездействия автоматически блокировать хранилище?") {
                     val options = listOf(1, 5, 10, 15, 30, 0)
-                    options.forEach { value ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                                .clickable { onAutoLock(value) }
-                                .padding(horizontal = 8.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(selected = autoLock == value, onClick = { onAutoLock(value) })
-                            Text(
-                                if (value == 0) "При каждом сворачивании" else "Через $value мин.",
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyLarge
-                            )
+                    fun labelFor(value: Int) = if (value == 0) "При каждом сворачивании" else "Через $value мин."
+                    var expanded by remember { mutableStateOf(false) }
+                    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+                        OutlinedTextField(
+                            value = labelFor(autoLock),
+                            onValueChange = {},
+                            readOnly = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(),
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                        )
+                        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                            options.forEach { value ->
+                                DropdownMenuItem(
+                                    text = { Text(labelFor(value)) },
+                                    onClick = {
+                                        onAutoLock(value)
+                                        expanded = false
+                                    },
+                                    trailingIcon = if (autoLock == value) {
+                                        { Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary) }
+                                    } else null
+                                )
+                            }
                         }
                     }
                 }
@@ -2515,15 +2693,19 @@ private fun SettingsContent(
             item {
                 SettingsCard("Passkeys / WebAuthn", "Вход без пароля с использованием криптографического ключа.") {
                     Text(
-                        "KeyNode зарегистрирован как поставщик Passkeys для Android. Сейчас поддерживаются только проверенные нативные приложения; браузерные вызовы отключены до завершения настройки доверенных браузеров.",
+                        "KeyNode может выступать поставщиком Passkeys (Credential Provider) для Android. Кнопка ниже открывает системные настройки «Пользователи и аккаунты» / «Пароли и аккаунты», где нужно включить KeyNode. Сейчас поддерживаются в основном нативные приложения; браузерные вызовы ограничены.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedButton(onClick = onManagePasskeys, modifier = Modifier.fillMaxWidth()) {
-                        Text("Управление Passkeys")
+                        Text("Управление Passkeys в KeyNode")
                     }
                     Button(onClick = onEnablePasskeys, modifier = Modifier.fillMaxWidth()) {
-                        Text("Подключить KeyNode как поставщика")
+                        Text(
+                            "Открыть системные настройки поставщика",
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
             }
@@ -2535,6 +2717,26 @@ private fun SettingsContent(
                         Spacer(Modifier.width(8.dp))
                         Text("Заблокировать хранилище")
                     }
+                    OutlinedButton(
+                        onClick = onWipe,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        )
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Удалить все данные без восстановления",
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text(
+                        "Удаление стирает локальную базу паролей, вложения, Passkeys и настройки текущего профиля. Восстановить данные будет невозможно без заранее созданной резервной копии.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
             }
 

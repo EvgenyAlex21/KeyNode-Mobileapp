@@ -278,6 +278,34 @@ object ProfileKeyProtection {
     /** Called when biometric enrollment invalidated the key; user must fall back to PIN. */
     fun clearInvalidBiometric(context: Context, profile: String) = removeBiometric(context, profile)
 
+    /** Permanently remove all Keystore and preference material for a profile. */
+    fun wipeProfile(context: Context, profile: String) {
+        val normalized = ProfileAuth.normalizeProfile(profile)
+        val p = prefix(normalized)
+        val editor = prefs(context).edit()
+        listOf(
+            "vault_pin_wrap", "vault_pin_iterations",
+            "vault_recovery_wrap", "vault_recovery_iterations",
+            "vault_bio_wrap", "biometric",
+            "recovery_salt", "recovery_hash", "recovery_iterations"
+        ).forEach { editor.remove(p + it) }
+        // Also remove any other keys for this token prefix
+        prefs(context).all.keys.filter { it.startsWith(p) }.forEach { editor.remove(it) }
+        editor.commit()
+        removeBiometric(context, normalized)
+        runCatching {
+            val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+            listOf(
+                "KeyNodeVault_${Vault.profileToken(normalized)}",
+                "KeyNodeSeal_${Vault.profileToken(normalized)}",
+                bioAlias(normalized)
+            ).forEach { alias ->
+                if (store.containsAlias(alias)) store.deleteEntry(alias)
+            }
+        }
+        cancelPendingBiometric(normalized)
+    }
+
     /** A non-exportable device seal prevents offline PIN guessing from copied app files. */
     private fun sealForDevice(context: Context, profile: String, purpose: String, bytes: ByteArray): ByteArray {
         val key = getOrCreateDeviceSealKey(profile)
