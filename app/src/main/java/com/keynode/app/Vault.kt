@@ -1,6 +1,7 @@
 package com.keynode.app
 
 import android.content.Context
+import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.security.keystore.KeyGenParameterSpec
@@ -127,24 +128,35 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         return result.sortedBy { it.title.lowercase(Locale.ROOT) }
     }
 
-    override fun save(entry: Entry) {
+    override fun save(entry: Entry): Long {
         val folderId = resolveGroupId(GroupKind.FOLDER, entry.folderId, entry.folderName)
         val collectionId = resolveGroupId(GroupKind.COLLECTION, entry.collectionId, entry.collectionName)
-        val values = arrayOf(
-            encrypt(entry.title), encrypt(entry.site), encrypt(entry.username),
-            encrypt(entry.password), encrypt(entry.note), encrypt(entry.totpSecret)
-        )
+        val title = encrypt(entry.title)
+        val site = encrypt(entry.site)
+        val username = encrypt(entry.username)
+        val password = encrypt(entry.password)
+        val note = encrypt(entry.note)
+        val totpSecret = encrypt(entry.totpSecret)
         val db = writableDatabase
-        if (entry.id == 0L) {
-            db.execSQL(
-                "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type,folder_id,collection_id) VALUES(?,?,?,?,?,?,?,?,?)",
-                values + arrayOf(entry.type.name, folderId, collectionId)
-            )
+        return if (entry.id == 0L) {
+            val values = ContentValues().apply {
+                put("title", title)
+                put("site", site)
+                put("username", username)
+                put("password", password)
+                put("note", note)
+                put("totp_secret", totpSecret)
+                put("entry_type", entry.type.name)
+                put("folder_id", folderId)
+                put("collection_id", collectionId)
+            }
+            db.insertOrThrow("entries", null, values)
         } else {
             db.execSQL(
                 "UPDATE entries SET title=?,site=?,username=?,password=?,note=?,totp_secret=?,entry_type=?,folder_id=?,collection_id=? WHERE id=?",
-                arrayOf<Any>(values[0], values[1], values[2], values[3], values[4], values[5], entry.type.name, folderId, collectionId, entry.id)
+                arrayOf<Any>(title, site, username, password, note, totpSecret, entry.type.name, folderId, collectionId, entry.id)
             )
+            entry.id
         }
     }
 
@@ -628,7 +640,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
 
 interface VaultRepository {
     fun list(): List<Entry>
-    fun save(entry: Entry)
+    fun save(entry: Entry): Long
     fun delete(id: Long)
     fun replaceAll(entries: List<Entry>)
 }

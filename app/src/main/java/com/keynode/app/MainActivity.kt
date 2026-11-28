@@ -10,12 +10,15 @@ import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.util.Log
 import androidx.fragment.app.FragmentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.fadeOut
@@ -90,6 +93,39 @@ import javax.crypto.Cipher
 
 class MainActivity : FragmentActivity() {
     internal var userInteractionListener: (() -> Unit)? = null
+    private val pendingActivityResults = mutableMapOf<Int, (Int, Intent?) -> Unit>()
+
+    /** Launches system document pickers with request codes supported by FragmentActivity. */
+    internal fun launchDocumentActivity(
+        intent: Intent,
+        requestCode: Int,
+        callback: (resultCode: Int, data: Intent?) -> Unit
+    ) {
+        require(requestCode in 0..0xFFFF) { "Код запроса должен помещаться в 16 бит" }
+        check(!pendingActivityResults.containsKey(requestCode)) { "Операция с таким кодом уже выполняется" }
+        pendingActivityResults[requestCode] = callback
+        Log.i("KeyNodeDocumentPicker", "Launching document action=${intent.action} requestCode=$requestCode")
+        try {
+            startActivityForResult(intent, requestCode)
+        } catch (error: Throwable) {
+            pendingActivityResults.remove(requestCode)
+            throw error
+        }
+    }
+
+    @Deprecated("Legacy callback used only to bridge document pickers on older FragmentActivity versions")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val callback = pendingActivityResults.remove(requestCode)
+        Log.i("KeyNodeDocumentPicker", "Document result requestCode=$requestCode resultCode=$resultCode uriPresent=${data?.data != null}")
+        if (callback != null) {
+            try {
+                callback(resultCode, data)
+            } catch (error: Throwable) {
+                Log.e("KeyNodeActivityResult", "Document result callback failed; requestCode=$requestCode", error)
+            }
+        }
+    }
 
     override fun onUserInteraction() {
         super.onUserInteraction()
@@ -104,6 +140,11 @@ class MainActivity : FragmentActivity() {
 }
 
 private const val BACKUP_LOG_TAG = "KeyNodeBackup"
+private const val REQUEST_ADD_ATTACHMENT = 0x4B01
+private const val REQUEST_EXPORT_ATTACHMENT = 0x4B02
+private const val REQUEST_EXPORT_XLSX = 0x4B03
+private const val REQUEST_EXPORT_KBX = 0x4B04
+private const val REQUEST_IMPORT_BACKUP = 0x4B05
 
 private enum class AuthScreen { LOGIN, REGISTER, RECOVERY, RESET_PIN, UPGRADE_KEY }
 private enum class Page { VAULT, SETTINGS, DETAIL, SECURITY, GROUPS, GROUP_DETAIL, PASSKEYS, EDITOR }
@@ -281,10 +322,11 @@ fun KeyNodeApp() {
         biometricAttempted = false
     }
 
-    val addAttachmentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+    fun handleAddAttachmentResult(uri: Uri?) {
         if (uri != null) {
             val entryId = pendingAttachmentEntryId
             val vault = currentVault
+            Log.i("KeyNodeAttachment", "Attachment picker returned a document; entryId=$entryId")
             coroutineScope.launch {
                 try {
                     require(entryId > 0L) { "Не выбрана запись для вложения. Вернитесь в запись и повторите действие." }
@@ -319,10 +361,12 @@ fun KeyNodeApp() {
                         }
                     }
                     attachmentRevision++
+                    Log.i("KeyNodeAttachment", "Attachment encrypted and saved; entryId=$entryId sizeBytes=${created.sizeBytes}")
                     notice = "Файл «${created.fileName}» зашифрован и добавлен. Размер: ${created.sizeBytes / 1024} КБ."
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (t: Throwable) {
+                    Log.e("KeyNodeAttachment", "Attachment add/encrypt failed; entryId=$entryId", t)
                     notice = attachmentFailureMessage("Добавление и шифрование файла", t)
                 } finally {
                     pendingAttachmentEntryId = 0L
@@ -332,7 +376,21 @@ fun KeyNodeApp() {
             pendingAttachmentEntryId = 0L
         }
     }
-    val exportAttachmentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri: Uri? ->
+    fun launchAddAttachmentPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        runCatching {
+            activity.launchDocumentActivity(intent, REQUEST_ADD_ATTACHMENT) { resultCode, data ->
+                handleAddAttachmentResult(if (resultCode == android.app.Activity.RESULT_OK) data?.data else null)
+            }
+        }.onFailure {
+            Log.e("KeyNodeAttachment", "Unable to launch attachment picker", it)
+            notice = "Не удалось открыть выбор файла. Проверьте, что на устройстве доступен файловый менеджер."
+        }
+    }
+    fun handleExportAttachmentResult(uri: Uri?) {
         val attachment = pendingAttachmentExport
         if (uri != null && attachment != null) {
             coroutineScope.launch {
@@ -360,9 +418,23 @@ fun KeyNodeApp() {
             pendingAttachmentExport = null
         }
     }
-    val plainExportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    ) { uri: Uri? ->
+    fun launchExportAttachmentPicker(fileName: String) {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_TITLE, fileName)
+        }
+        runCatching {
+            activity.launchDocumentActivity(intent, REQUEST_EXPORT_ATTACHMENT) { resultCode, data ->
+                handleExportAttachmentResult(if (resultCode == android.app.Activity.RESULT_OK) data?.data else null)
+            }
+        }.onFailure {
+            Log.e("KeyNodeAttachment", "Unable to launch attachment export picker", it)
+            pendingAttachmentExport = null
+            notice = "Не удалось открыть окно сохранения вложения: ${it.message ?: it::class.java.simpleName}"
+        }
+    }
+    fun handlePlainExportResult(uri: Uri?) {
         if (uri != null && !backupBusy) {
             backupBusy = true
             backupStage = "Подготовка XLSX"
@@ -392,9 +464,22 @@ fun KeyNodeApp() {
             Log.i(BACKUP_LOG_TAG, "Plain export cancelled by user")
         }
     }
-    val encryptedExportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/octet-stream")
-    ) { uri: Uri? ->
+    fun launchPlainExportPicker() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            putExtra(Intent.EXTRA_TITLE, "KeyNode-export.xlsx")
+        }
+        runCatching {
+            activity.launchDocumentActivity(intent, REQUEST_EXPORT_XLSX) { resultCode, data ->
+                handlePlainExportResult(if (resultCode == android.app.Activity.RESULT_OK) data?.data else null)
+            }
+        }.onFailure {
+            Log.e(BACKUP_LOG_TAG, "Unable to launch XLSX export picker", it)
+            notice = "Не удалось открыть окно сохранения Excel: ${it.message ?: it::class.java.simpleName}"
+        }
+    }
+    fun handleEncryptedExportResult(uri: Uri?) {
         if (uri != null && !backupBusy) {
             val passphrase = exportPassword.toCharArray()
             backupBusy = true
@@ -442,7 +527,22 @@ fun KeyNodeApp() {
             Log.i(BACKUP_LOG_TAG, "Encrypted export cancelled by user")
         }
     }
-    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+    fun launchEncryptedExportPicker() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_TITLE, "KeyNode-backup.kbx")
+        }
+        runCatching {
+            activity.launchDocumentActivity(intent, REQUEST_EXPORT_KBX) { resultCode, data ->
+                handleEncryptedExportResult(if (resultCode == android.app.Activity.RESULT_OK) data?.data else null)
+            }
+        }.onFailure {
+            Log.e(BACKUP_LOG_TAG, "Unable to launch KBX export picker", it)
+            notice = "Не удалось открыть окно сохранения .kbx: ${it.message ?: it::class.java.simpleName}"
+        }
+    }
+    fun handleImportResult(uri: Uri?) {
         if (uri != null && !backupBusy) {
             backupBusy = true
             backupStage = "Чтение выбранного файла"
@@ -510,6 +610,25 @@ fun KeyNodeApp() {
             }
         } else if (uri == null) {
             Log.i(BACKUP_LOG_TAG, "Import picker cancelled by user")
+        }
+    }
+    fun launchImportPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/octet-stream",
+                "application/x-keynode-backup"
+            ))
+        }
+        runCatching {
+            activity.launchDocumentActivity(intent, REQUEST_IMPORT_BACKUP) { resultCode, data ->
+                handleImportResult(if (resultCode == android.app.Activity.RESULT_OK) data?.data else null)
+            }
+        }.onFailure {
+            Log.e(BACKUP_LOG_TAG, "Unable to launch backup import picker", it)
+            notice = "Не удалось открыть окно выбора резервной копии: ${it.message ?: it::class.java.simpleName}"
         }
     }
     LaunchedEffect(profile, authScreen) {
@@ -919,7 +1038,10 @@ fun KeyNodeApp() {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             AnimatedContent(
                 targetState = page,
-                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                transitionSpec = {
+                    (fadeIn(tween(220)) + slideInHorizontally(tween(220)) { width -> width / 18 }) togetherWith
+                        (fadeOut(tween(150)) + slideOutHorizontally(tween(150)) { width -> -width / 22 })
+                },
                 label = "KeyNodePageTransition"
             ) { visiblePage ->
                 when {
@@ -1014,7 +1136,7 @@ fun KeyNodeApp() {
                     onExport = { Log.i(BACKUP_LOG_TAG, "Export dialog opened"); showExportDialog = true },
                     onImport = {
                         Log.i(BACKUP_LOG_TAG, "Import picker requested")
-                        runCatching { importLauncher.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream", "*/*")) }
+                        runCatching { launchImportPicker() }
                             .onFailure { Log.e(BACKUP_LOG_TAG, "Cannot launch import picker", it); notice = "Не удалось открыть окно выбора файла: ${it.message}" }
                     },
                     onAutofillSettings = {
@@ -1141,7 +1263,33 @@ fun KeyNodeApp() {
                     onBack = { page = Page.SETTINGS }
                 )
                 visiblePage == Page.EDITOR -> EntryEditorScreen(
-                    old = editing, folders = folders, collections = collections, presetGroup = entryGroupPreset,
+                    old = editing,
+                    folders = folders,
+                    collections = collections,
+                    presetGroup = entryGroupPreset,
+                    attachments = remember(editing?.id, attachmentRevision) {
+                        editing?.id?.takeIf { it > 0L }?.let { currentVault?.listAttachments(it) }.orEmpty()
+                    },
+                    onAddAttachment = {
+                        val entryId = editing?.id ?: 0L
+                        if (entryId > 0L) {
+                            pendingAttachmentEntryId = entryId
+                            launchAddAttachmentPicker()
+                        } else {
+                            notice = "Сначала сохраните заметку, затем добавьте к ней файл."
+                        }
+                    },
+                    onExportAttachment = { attachment ->
+                        pendingAttachmentExport = attachment
+                        launchExportAttachmentPicker(attachment.fileName)
+                    },
+                    onDeleteAttachment = { attachment ->
+                        runCatching {
+                            currentVault?.deleteAttachment(attachment.id) ?: error("Хранилище закрыто.")
+                            attachmentRevision++
+                            notice = "Вложение удалено."
+                        }.onFailure { notice = attachmentFailureMessage("Удаление вложения", it) }
+                    },
                     onSave = { entry ->
                         runCatching {
                             currentVault?.save(entry) ?: error("Хранилище не открыто")
@@ -1160,7 +1308,24 @@ fun KeyNodeApp() {
                             if (entry.type == EntryType.LOGIN && entry.site.isNotBlank()) coroutineScope.launch {
                                 if (runCatching { FaviconStore.fetchAfterSave(context, entry.site) }.getOrDefault(false)) faviconRevision++
                             }
+                            notice = if (entry.type == EntryType.SECURE_NOTE) "Заметка сохранена." else "Запись сохранена."
                         }.onFailure { notice = it.message ?: "Не удалось сохранить запись" }
+                    },
+                    onSaveAndAttach = { entry ->
+                        runCatching {
+                            val savedId = currentVault?.save(entry) ?: error("Хранилище не открыто")
+                            entries = currentVault?.list().orEmpty()
+                            folders = currentVault?.listGroups(GroupKind.FOLDER).orEmpty()
+                            collections = currentVault?.listGroups(GroupKind.COLLECTION).orEmpty()
+                            selected = entries.firstOrNull { it.id == savedId }
+                                ?: error("Заметка сохранена, но не удалось открыть её для добавления файла")
+                            detailReturnPage = editorReturnPage
+                            editing = null
+                            entryGroupPreset = null
+                            pendingAttachmentEntryId = savedId
+                            page = Page.DETAIL
+                            launchAddAttachmentPicker()
+                        }.onFailure { notice = it.message ?: "Не удалось сохранить заметку перед добавлением файла" }
                     },
                     onDismiss = {
                         editing = null
@@ -1172,8 +1337,8 @@ fun KeyNodeApp() {
                     entry = selected!!,
                     iconRevision = faviconRevision,
                     attachments = remember(selected!!.id, attachmentRevision) { currentVault?.listAttachments(selected!!.id).orEmpty() },
-                    onAddAttachment = { pendingAttachmentEntryId = selected!!.id; addAttachmentLauncher.launch(arrayOf("*/*")) },
-                    onExportAttachment = { attachment -> pendingAttachmentExport = attachment; exportAttachmentLauncher.launch(attachment.fileName) },
+                    onAddAttachment = { pendingAttachmentEntryId = selected!!.id; launchAddAttachmentPicker() },
+                    onExportAttachment = { attachment -> pendingAttachmentExport = attachment; launchExportAttachmentPicker(attachment.fileName) },
                     onDeleteAttachment = { attachment ->
                         runCatching {
                             currentVault?.deleteAttachment(attachment.id) ?: error("Хранилище закрыто.")
@@ -1232,23 +1397,28 @@ fun KeyNodeApp() {
                     onDismissRequest = { if (!backupBusy) showExportDialog = false },
                     title = { Text("Экспорт данных", fontWeight = FontWeight.SemiBold) },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
                             Text(
                                 "Выберите формат резервной копии. Рекомендуется зашифрованный .kbx — он сохраняет записи, папки, коллекции, Passkeys и вложения.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             OutlinedTextField(
-                                exportPassword,
-                                { exportPassword = it },
+                                value = exportPassword,
+                                onValueChange = { exportPassword = it },
                                 modifier = Modifier.fillMaxWidth(),
-                                label = { Text("Пароль для .kbx · от 10 символов *") },
+                                label = { Text("Пароль для .kbx *") },
                                 singleLine = true,
                                 interactionSource = exportPasswordInteraction,
                                 isError = exportPasswordFocused && !exportPasswordValid,
                                 supportingText = if (exportPasswordFocused) ({
-                                    Text(if (exportPasswordValid) "✓ Пароль допустим" else "Минимум 10 символов",
-                                        color = if (exportPasswordValid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                                    Text(
+                                        if (exportPasswordValid) "✓ Пароль допустим" else "Введите не менее 10 символов",
+                                        color = if (exportPasswordValid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                    )
                                 }) else null,
                                 visualTransformation = PasswordVisualTransformation(),
                                 enabled = !backupBusy
@@ -1262,38 +1432,42 @@ fun KeyNodeApp() {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
                                 Text(backupStage.ifBlank { "Создание копии…" }, style = MaterialTheme.typography.bodySmall)
                             }
-                        }
-                    },
-                    confirmButton = {
-                        Column(
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
+                            Spacer(Modifier.height(2.dp))
                             Button(
-                                enabled = !backupBusy,
+                                enabled = !backupBusy && exportPasswordValid,
                                 onClick = {
-                                    if (exportPassword.length < 10) {
-                                        notice = "Пароль резервной копии должен содержать не менее 10 символов"
-                                    } else {
-                                        showExportDialog = false
-                                        runCatching { encryptedExportLauncher.launch("KeyNode-backup.kbx") }
-                                            .onFailure { Log.e(BACKUP_LOG_TAG, "Cannot launch encrypted export picker", it); notice = "Не удалось открыть окно сохранения: ${it.message}" }
-                                    }
-                                }
+                                    showExportDialog = false
+                                    runCatching { launchEncryptedExportPicker() }
+                                        .onFailure {
+                                            Log.e(BACKUP_LOG_TAG, "Cannot launch encrypted export picker", it)
+                                            notice = "Не удалось открыть окно сохранения: ${it.message}"
+                                        }
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                                shape = RoundedCornerShape(15.dp)
                             ) { Text("Экспортировать .kbx") }
                             OutlinedButton(
                                 enabled = !backupBusy,
                                 onClick = {
                                     showExportDialog = false
-                                    runCatching { plainExportLauncher.launch("KeyNode-export.xlsx") }
-                                        .onFailure { Log.e(BACKUP_LOG_TAG, "Cannot launch XLSX export picker", it); notice = "Не удалось открыть окно сохранения: ${it.message}" }
-                                }
+                                    runCatching { launchPlainExportPicker() }
+                                        .onFailure {
+                                            Log.e(BACKUP_LOG_TAG, "Cannot launch XLSX export picker", it)
+                                            notice = "Не удалось открыть окно сохранения: ${it.message}"
+                                        }
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                                shape = RoundedCornerShape(15.dp)
                             ) { Text("Экспортировать Excel") }
+                            TextButton(
+                                enabled = !backupBusy,
+                                onClick = { showExportDialog = false },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                            ) { Text("Отмена") }
                         }
                     },
-                    dismissButton = {
-                        TextButton(enabled = !backupBusy, onClick = { showExportDialog = false }) { Text("Отмена") }
-                    }
+                    confirmButton = {},
+                    dismissButton = {}
                 )
             }
             if (showWipeDialog) {
@@ -1410,7 +1584,7 @@ fun KeyNodeApp() {
                                 newCredential,
                                 { newCredential = if (credentialChange == "pin") it.filter(Char::isDigit).take(8) else it },
                                 Modifier.fillMaxWidth(),
-                                label = { Text(if (credentialChange == "pin") "Новый PIN · 4–8 цифр *" else "Новый секретный код · от 8 символов *") },
+                                label = { Text(if (credentialChange == "pin") "Новый PIN *" else "Новый секретный код *") },
                                 singleLine = true,
                                 enabled = !authBusy,
                                 interactionSource = newCredentialInteraction,
@@ -1718,13 +1892,13 @@ private fun AuthContent(
                 }
                 when (screen) {
                     AuthScreen.REGISTER -> {
-                        SecureField("PIN-код · 4–8 цифр", pin, onPin, pinVisible, onPinVisible, true)
+                        SecureField("PIN-код", pin, onPin, pinVisible, onPinVisible, true)
                         SecureField(
                             "Повторите PIN-код", repeatPin, onRepeatPin, repeatVisible, onRepeatVisible, true,
                             validationHint = if (repeatPin.isBlank()) "Повторите PIN-код" else "PIN-коды должны совпадать",
                             isValidOverride = repeatPin.length in 4..8 && repeatPin.all(Char::isDigit) && repeatPin == pin
                         )
-                        SecureField("Секретный код восстановления · от 8 символов", recovery, onRecovery, recoveryVisible, onRecoveryVisible, false)
+                        SecureField("Секретный код восстановления", recovery, onRecovery, recoveryVisible, onRecoveryVisible, false)
                         Button(onClick = onRegister, Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(18.dp), enabled = !busy) { Text(if (busy) "Создание хранилища…" else "Создать защищённое хранилище") }
                         Text("Секретный код понадобится при блокировке. Не храните его рядом с PIN.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -1749,7 +1923,7 @@ private fun AuthContent(
                         TextButton(onClick = onShowLogin) { Text("Назад ко входу") }
                     }
                     AuthScreen.RESET_PIN -> {
-                        SecureField("Новый PIN · 4–8 цифр", newPin, onNewPin, pinVisible, onPinVisible, true)
+                        SecureField("Новый PIN", newPin, onNewPin, pinVisible, onPinVisible, true)
                         SecureField(
                             "Повторите новый PIN", repeatNewPin, onRepeatNewPin, repeatVisible, onRepeatVisible, true,
                             validationHint = if (repeatNewPin.isBlank()) "Повторите новый PIN" else "PIN-коды должны совпадать",
@@ -2292,63 +2466,12 @@ private fun EntryDetail(
             }
 
             if (entry.type == EntryType.SECURE_NOTE) item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-                ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("Файлы и документы", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                Text("Вложения хранятся в зашифрованном виде", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            IconButton(onClick = onAddAttachment) {
-                                Icon(Icons.Default.AttachFile, contentDescription = "Добавить вложение",
-                                    tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                        if (attachments.isEmpty()) {
-                            Text("Пока нет вложений", style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            attachments.forEach { attachment ->
-                                Row(
-                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(Icons.Default.AttachFile, contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary)
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(attachment.fileName, maxLines = 1, style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium)
-                                        Text("${(attachment.sizeBytes / 1024).coerceAtLeast(1)} КБ · ${attachment.mimeType}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    IconButton(onClick = { onExportAttachment(attachment) }) {
-                                        Icon(Icons.Default.FileDownload, contentDescription = "Экспортировать вложение")
-                                    }
-                                    IconButton(onClick = { onDeleteAttachment(attachment) }) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Удалить вложение",
-                                            tint = MaterialTheme.colorScheme.error)
-                                    }
-                                }
-                            }
-                        }
-                        OutlinedButton(onClick = onAddAttachment, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.Add, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Добавить файл · до 25 МБ")
-                        }
-                        Text("При экспорте создаётся обычная расшифрованная копия вне KeyNode. Её нужно хранить отдельно и безопасно.",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
+                AttachmentFilesSection(
+                    attachments = attachments,
+                    onAddAttachment = onAddAttachment,
+                    onExportAttachment = onExportAttachment,
+                    onDeleteAttachment = onDeleteAttachment
+                )
             }
         }
     }
@@ -3252,6 +3375,84 @@ private fun SettingsContent(
 }
 
 @Composable
+private fun AttachmentFilesSection(
+    attachments: List<AttachmentInfo>,
+    onAddAttachment: () -> Unit,
+    onExportAttachment: (AttachmentInfo) -> Unit,
+    onDeleteAttachment: (AttachmentInfo) -> Unit,
+    addButtonText: String = "Добавить файл · до 25 МБ",
+    emptyText: String = "Пока нет вложений",
+    helperText: String = "Вложения шифруются локально. При экспорте создаётся обычная расшифрованная копия вне KeyNode."
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().animateContentSize(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Файлы и документы", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("Вложения хранятся в зашифрованном виде", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Icon(Icons.Default.AttachFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            }
+            AnimatedContent(
+                targetState = attachments,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                label = "AttachmentListTransition"
+            ) { visibleAttachments ->
+                if (visibleAttachments.isEmpty()) {
+                    Text(emptyText, style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        visibleAttachments.forEach { attachment ->
+                            Row(
+                                Modifier.fillMaxWidth().animateContentSize().clip(RoundedCornerShape(14.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.AttachFile, contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(attachment.fileName, maxLines = 1, style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium)
+                                    Text("${(attachment.sizeBytes / 1024).coerceAtLeast(1)} КБ · ${attachment.mimeType}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                IconButton(onClick = { onExportAttachment(attachment) }) {
+                                    Icon(Icons.Default.FileDownload, contentDescription = "Экспортировать вложение")
+                                }
+                                IconButton(onClick = { onDeleteAttachment(attachment) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Удалить вложение",
+                                        tint = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            OutlinedButton(
+                onClick = onAddAttachment,
+                modifier = Modifier.fillMaxWidth().animateContentSize(),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                AnimatedContent(targetState = addButtonText, label = "AttachmentButtonLabel") { label -> Text(label) }
+            }
+            Text(helperText, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
 private fun StatusLine(title: String, value: String, positive: Boolean) {
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
@@ -3326,7 +3527,12 @@ private fun EntryEditorScreen(
     folders: List<VaultGroup>,
     collections: List<VaultGroup>,
     presetGroup: VaultGroup? = null,
+    attachments: List<AttachmentInfo> = emptyList(),
+    onAddAttachment: () -> Unit = {},
+    onExportAttachment: (AttachmentInfo) -> Unit = {},
+    onDeleteAttachment: (AttachmentInfo) -> Unit = {},
     onSave: (Entry) -> Unit,
+    onSaveAndAttach: (Entry) -> Unit,
     onDismiss: () -> Unit
 ) {
     var title by remember(old?.id) { mutableStateOf(old?.title.orEmpty()) }
@@ -3361,6 +3567,47 @@ private fun EntryEditorScreen(
     val siteValid = isValidSiteOrPackage(site)
     val passwordValid = password.isNotBlank()
     val noteValid = note.isNotBlank()
+
+    fun buildEntry(): Entry? {
+        validation = ""
+        when {
+            title.isBlank() -> validation = "Укажите название записи."
+            type == EntryType.SECURE_NOTE && note.isBlank() -> validation = "Введите текст заметки."
+            type == EntryType.LOGIN && site.isBlank() -> validation = "Укажите адрес сайта или package приложения."
+            type == EntryType.LOGIN && !isValidSiteOrPackage(site) -> validation = "Введите корректный URL сайта или package ID приложения."
+            type == EntryType.LOGIN && password.isBlank() -> validation = "Введите пароль."
+        }
+        if (validation.isNotBlank()) return null
+        val normalizedTotp = if (type == EntryType.LOGIN && totpSecret.isNotBlank()) {
+            runCatching { TotpGenerator.extractSecret(totpSecret) }.getOrElse {
+                validation = it.message ?: "Проверьте секрет 2FA."
+                return null
+            }
+        } else ""
+        return if (type == EntryType.SECURE_NOTE) {
+            Entry(
+                id = old?.id ?: 0L,
+                title = title.trim(),
+                note = note.trim(),
+                type = type,
+                folderName = folderName,
+                collectionName = collectionName
+            )
+        } else {
+            Entry(
+                id = old?.id ?: 0L,
+                title = title.trim(),
+                site = site.trim(),
+                username = username.trim(),
+                password = password,
+                note = note.trim(),
+                totpSecret = normalizedTotp,
+                type = type,
+                folderName = folderName,
+                collectionName = collectionName
+            )
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -3398,47 +3645,7 @@ private fun EntryEditorScreen(
                     ) { Text("Отмена") }
                     Button(
                         onClick = {
-                            validation = ""
-                            when {
-                                title.isBlank() -> validation = "Укажите название записи."
-                                type == EntryType.SECURE_NOTE && note.isBlank() -> validation = "Введите текст заметки."
-                                type == EntryType.LOGIN && site.isBlank() -> validation = "Укажите адрес сайта или package приложения."
-                                type == EntryType.LOGIN && !isValidSiteOrPackage(site) -> validation = "Введите корректный URL сайта или package ID приложения."
-                                type == EntryType.LOGIN && password.isBlank() -> validation = "Введите пароль."
-                                else -> {
-                                    val normalizedTotp = if (type == EntryType.LOGIN && totpSecret.isNotBlank()) {
-                                        runCatching { TotpGenerator.extractSecret(totpSecret) }.getOrElse {
-                                            validation = it.message ?: "Проверьте секрет 2FA."
-                                            return@Button
-                                        }
-                                    } else ""
-                                    onSave(
-                                        if (type == EntryType.SECURE_NOTE) {
-                                            Entry(
-                                                id = old?.id ?: 0L,
-                                                title = title.trim(),
-                                                note = note.trim(),
-                                                type = type,
-                                                folderName = folderName,
-                                                collectionName = collectionName
-                                            )
-                                        } else {
-                                            Entry(
-                                                id = old?.id ?: 0L,
-                                                title = title.trim(),
-                                                site = site.trim(),
-                                                username = username.trim(),
-                                                password = password,
-                                                note = note.trim(),
-                                                totpSecret = normalizedTotp,
-                                                type = type,
-                                                folderName = folderName,
-                                                collectionName = collectionName
-                                            )
-                                        }
-                                    )
-                                }
-                            }
+                            buildEntry()?.let(onSave)
                         },
                         modifier = Modifier.weight(1f).heightIn(min = 50.dp),
                         shape = RoundedCornerShape(16.dp)
@@ -3699,9 +3906,36 @@ private fun EntryEditorScreen(
                 }
             }
 
-            if (validation.isNotBlank()) {
-                item {
-                    Card(
+            item {
+                AnimatedVisibility(
+                    visible = type == EntryType.SECURE_NOTE,
+                    enter = fadeIn(tween(190)) + expandVertically(tween(190)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(120))
+                ) {
+                    AttachmentFilesSection(
+                        attachments = attachments,
+                        onAddAttachment = {
+                            if (old == null) buildEntry()?.let(onSaveAndAttach) else onAddAttachment()
+                        },
+                        onExportAttachment = onExportAttachment,
+                        onDeleteAttachment = onDeleteAttachment,
+                        addButtonText = if (old == null) "Сохранить заметку и выбрать файл" else "Добавить файл · до 25 МБ",
+                        emptyText = if (old == null) "Файлы можно добавить сразу после сохранения заметки" else "Пока нет вложений",
+                        helperText = if (old == null)
+                            "Новая заметка будет сохранена, после чего откроется выбор файла. Вложение сохранится в зашифрованном виде."
+                        else
+                            "Вложения шифруются локально. При экспорте создаётся обычная расшифрованная копия вне KeyNode."
+                    )
+                }
+            }
+
+            item {
+                AnimatedVisibility(
+                    visible = validation.isNotBlank(),
+                    enter = fadeIn(tween(160)) + expandVertically(tween(160)),
+                    exit = fadeOut(tween(100)) + shrinkVertically(tween(100))
+                ) {
+                    if (validation.isNotBlank()) Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
@@ -3723,7 +3957,7 @@ private fun EditorSection(
     content: @Composable ColumnScope.() -> Unit
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().animateContentSize(),
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)

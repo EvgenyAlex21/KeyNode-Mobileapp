@@ -5,9 +5,13 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.WindowManager
 import android.util.Log
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.biometric.BiometricManager
@@ -131,13 +135,37 @@ class AutofillSaveActivity : FragmentActivity() {
         val input = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
             filters = arrayOf(android.text.InputFilter.LengthFilter(8))
-            hint = "PIN · 4–8 цифр"
+            hint = "PIN-код"
             isSingleLine = true
         }
+        val validationText = TextView(this).apply {
+            text = "Введите PIN длиной 4–8 цифр"
+            textSize = 12f
+            setTextColor(getColor(android.R.color.holo_red_dark))
+            setPadding(0, (4 * resources.displayMetrics.density).toInt(), 0, 0)
+        }
+        val inputLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val horizontal = (24 * resources.displayMetrics.density).toInt()
+            val vertical = (8 * resources.displayMetrics.density).toInt()
+            setPadding(horizontal, vertical, horizontal, 0)
+            addView(input, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(validationText, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val candidate = s?.toString().orEmpty()
+                val valid = candidate.length in 4..8 && candidate.all(Char::isDigit)
+                validationText.text = if (valid) "✓ PIN допустим" else "Введите PIN длиной 4–8 цифр"
+                validationText.setTextColor(getColor(if (valid) android.R.color.holo_green_dark else android.R.color.holo_red_dark))
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
         val dialog = AlertDialog.Builder(this)
             .setTitle("Подтвердить сохранение")
             .setMessage("Введите PIN, чтобы открыть ключ хранилища")
-            .setView(input)
+            .setView(inputLayout)
             .setPositiveButton("Сохранить", null)
             .setNegativeButton("Отмена") { _, _ -> cancel(null) }
             .create()
@@ -146,7 +174,9 @@ class AutofillSaveActivity : FragmentActivity() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val pin = input.text?.toString().orEmpty()
                 if (pin.length !in 4..8 || pin.any { !it.isDigit() }) {
-                    input.error = "Введите 4–8 цифр"
+                    validationText.text = "Введите PIN длиной 4–8 цифр"
+                    validationText.setTextColor(getColor(android.R.color.holo_red_dark))
+                    input.requestFocus()
                     return@setOnClickListener
                 }
                 if (checkingPin) return@setOnClickListener
