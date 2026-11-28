@@ -47,9 +47,59 @@ class BackupAndImportTest {
         val source = ByteArrayOutputStream().also {
             ExcelWorkbook.write(listOf(Entry(title = "Test", site = "https://example.org", username = "u", password = "p")), it)
         }.toByteArray()
-        val changed = rewriteSheet(source) { it.replace("Название", "Name") }
+        val changed = rewriteSheet(source) { it.replace(">name</t>", ">unknown_header</t>") }
         assertThrows(IllegalArgumentException::class.java) {
             ExcelWorkbook.read(ByteArrayInputStream(changed))
+        }
+    }
+
+
+    @Test
+    fun workbookUsesStableEnglishHeaders() {
+        val source = ByteArrayOutputStream().also {
+            ExcelWorkbook.write(listOf(Entry(title = "Test", site = "https://example.org", password = "p")), it)
+        }.toByteArray()
+        val sheet = ZipInputStream(ByteArrayInputStream(source)).use { zip ->
+            var found = ""
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (entry.name == "xl/worksheets/sheet1.xml") found = zip.readBytes().toString(Charsets.UTF_8)
+            }
+            found
+        }
+        listOf("name", "url", "username", "password", "note", "totp_secret", "entry_type", "folder", "collection")
+            .forEach { assertTrue("Missing English header: $it", sheet.contains(">$it</t>")) }
+    }
+
+    @Test
+    fun importRemainsCompatibleWithLegacyRussianHeaders() {
+        val source = ByteArrayOutputStream().also {
+            ExcelWorkbook.write(listOf(Entry(title = "Old", site = "https://example.org", username = "u", password = "p")), it)
+        }.toByteArray()
+        val replacements = mapOf(
+            "name" to "Название", "url" to "Сайт или приложение", "username" to "Логин",
+            "password" to "Пароль", "note" to "Заметка", "totp_secret" to "Секрет TOTP",
+            "entry_type" to "Тип записи", "folder" to "Папка", "collection" to "Коллекция"
+        )
+        val legacy = rewriteSheet(source) { sheet ->
+            replacements.entries.fold(sheet) { text, (english, russian) -> text.replace(">$english</t>", ">$russian</t>") }
+        }
+        val restored = ExcelWorkbook.read(ByteArrayInputStream(legacy)).single()
+        assertEquals("Old", restored.title)
+        assertEquals("https://example.org", restored.site)
+        assertEquals("p", restored.password)
+    }
+
+    @Test
+    fun xlsxRejectsDoctypeWithoutDependingOnUnsupportedParserFeatures() {
+        val source = ByteArrayOutputStream().also {
+            ExcelWorkbook.write(listOf(Entry(title = "Test", site = "https://example.org", password = "p")), it)
+        }.toByteArray()
+        val malicious = rewriteSheet(source) { sheet ->
+            sheet.replaceFirst("?>", "?>\n<!DOCTYPE worksheet [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ExcelWorkbook.read(ByteArrayInputStream(malicious))
         }
     }
 

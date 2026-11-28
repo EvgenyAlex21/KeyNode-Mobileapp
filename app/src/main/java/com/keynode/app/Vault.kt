@@ -212,6 +212,74 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         attachmentIds.forEach(::deleteAttachmentFile)
     }
 
+    /** Deletes several selected records in one database transaction and removes their encrypted files. */
+    fun deleteEntries(ids: Set<Long>) {
+        val safeIds = ids.filter { it > 0L }.toSet()
+        if (safeIds.isEmpty()) return
+        val attachmentIds = mutableListOf<String>()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            safeIds.forEach { id ->
+                db.rawQuery("SELECT id FROM attachments WHERE entry_id=?", arrayOf(id.toString())).use { c ->
+                    while (c.moveToNext()) attachmentIds += c.getString(0)
+                }
+                db.delete("attachments", "entry_id=?", arrayOf(id.toString()))
+                db.delete("entries", "id=?", arrayOf(id.toString()))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        attachmentIds.forEach(::deleteAttachmentFile)
+    }
+
+    /** Appends browser/password-manager imports without clearing the existing vault or its attachments. */
+    fun appendImported(importedEntries: List<Entry>): Pair<Int, Int> {
+        require(importedEntries.size <= 5_000) { "Превышен лимит импортируемых записей: 5000" }
+        val existingKeys = list().mapTo(HashSet()) { importDedupeKey(it) }
+        var inserted = 0
+        var duplicates = 0
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            importedEntries.forEach { entry ->
+                val key = importDedupeKey(entry)
+                if (!existingKeys.add(key)) {
+                    duplicates += 1
+                    return@forEach
+                }
+                val folderId = resolveGroupIdInTransaction(db, GroupKind.FOLDER, entry.folderId, entry.folderName)
+                val collectionId = resolveGroupIdInTransaction(db, GroupKind.COLLECTION, entry.collectionId, entry.collectionName)
+                db.execSQL(
+                    "INSERT INTO entries(title,site,username,password,note,totp_secret,entry_type,folder_id,collection_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                    arrayOf(
+                        encrypt(entry.title.trim()), encrypt(entry.site.trim()), encrypt(entry.username),
+                        encrypt(entry.password), encrypt(entry.note), encrypt(entry.totpSecret),
+                        entry.type.name, folderId, collectionId
+                    )
+                )
+                inserted += 1
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return inserted to duplicates
+    }
+
+    private fun importDedupeKey(entry: Entry): String = listOf(
+        entry.type.name,
+        entry.title.trim().lowercase(Locale.ROOT),
+        entry.site.trim().lowercase(Locale.ROOT),
+        entry.username.trim().lowercase(Locale.ROOT),
+        entry.password,
+        entry.note,
+        entry.totpSecret,
+        entry.folderName.trim().lowercase(Locale.ROOT),
+        entry.collectionName.trim().lowercase(Locale.ROOT)
+    ).joinToString("\u0000")
+
     override fun replaceAll(entries: List<Entry>) {
         require(entries.size <= 5_000) { "Превышен лимит записей" }
         val existingAttachmentIds = mutableListOf<String>()

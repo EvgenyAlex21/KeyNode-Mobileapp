@@ -1,0 +1,249 @@
+package com.keynode.app
+
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+
+/**
+ * Imports common password-manager CSV exports without assuming a fixed column order.
+ * Supported header families include Chromium/Chrome/Comet/Edge, Firefox, Safari,
+ * Yandex Browser CSV, LastPass, Bitwarden and common KeePass/1Password variants.
+ */
+object BrowserCsvImporter {
+    data class Result(
+        val entries: List<Entry>,
+        val skippedRows: Int,
+        val detectedDelimiter: Char
+    )
+
+    private const val MAX_ROWS = 5_000
+    private const val MAX_FIELD_CHARS = 32_767
+
+    fun read(bytes: ByteArray): Result {
+        require(bytes.isNotEmpty()) { "CSV-файл пуст" }
+        val text = decode(bytes).removePrefix("\uFEFF")
+        require(text.isNotBlank()) { "CSV-файл пуст" }
+        val delimiter = detectDelimiter(text)
+        val rows = parseRecords(text, delimiter)
+        require(rows.isNotEmpty()) { "В CSV-файле нет строк" }
+        require(rows.size <= MAX_ROWS + 1) { "В CSV-файле больше $MAX_ROWS записей" }
+
+        val headers = rows.first().map(::normalizeHeader)
+        val columns = linkedMapOf<String, Int>()
+        headers.forEachIndexed { index, header ->
+            val role = roleForHeader(header) ?: return@forEachIndexed
+            require(columns.put(role, index) == null) {
+                "В CSV повторяется столбец «$role». Удалите дублирующий столбец и повторите импорт."
+            }
+        }
+        require("site" in columns || "note" in columns) {
+            "Не найден столбец URL или notes. Поддерживаются url, website, login_uri и notes."
+        }
+        require("password" in columns || "note" in columns) {
+            "Не найден столбец password / login_password или notes."
+        }
+
+        var skipped = 0
+        val imported = ArrayList<Entry>()
+        rows.drop(1).forEachIndexed { rowIndex, row ->
+            if (row.all { it.isBlank() }) return@forEachIndexed
+            require(row.size <= 64) { "Строка ${rowIndex + 2}: слишком много столбцов" }
+            require(row.all { it.length <= MAX_FIELD_CHARS }) {
+                "Строка ${rowIndex + 2}: значение превышает допустимую длину"
+            }
+
+            fun value(role: String): String = columns[role]?.let { row.getOrNull(it).orEmpty().trim() }.orEmpty()
+
+            val site = value("site")
+            val password = value("password")
+            val explicitType = value("type").uppercase(Locale.ROOT).replace('-', '_').replace(' ', '_')
+            val isNote = explicitType in setOf("NOTE", "SECURE_NOTE", "SECURENOTE", "SECURE_NOTES")
+            val rawNote = value("note")
+            if (isNote) {
+                if (rawNote.isBlank()) {
+                    skipped += 1
+                    return@forEachIndexed
+                }
+                imported += Entry(
+                    title = value("title").ifBlank { "Импортированная заметка ${rowIndex + 1}" },
+                    note = rawNote,
+                    type = EntryType.SECURE_NOTE,
+                    folderName = value("folder"),
+                    collectionName = value("collection")
+                )
+                return@forEachIndexed
+            }
+            if (site.isBlank() || password.isBlank()) {
+                skipped += 1
+                return@forEachIndexed
+            }
+
+            val title = value("title").ifBlank { titleFromSite(site, rowIndex + 1) }
+            val username = value("username")
+            val rawTotp = value("totp")
+            val totp = if (rawTotp.isBlank()) "" else runCatching {
+                TotpGenerator.extractSecret(rawTotp)
+            }.getOrDefault("")
+            val note = buildString {
+                append(rawNote)
+                if (rawTotp.isNotBlank() && totp.isBlank()) {
+                    if (isNotEmpty()) append('\n')
+                    append("OTPAuth: ").append(rawTotp)
+                }
+            }
+            imported += Entry(
+                title = title,
+                site = site,
+                username = username,
+                password = password,
+                note = note,
+                totpSecret = totp,
+                type = EntryType.LOGIN,
+                folderName = value("folder"),
+                collectionName = value("collection")
+            )
+        }
+        require(imported.isNotEmpty()) {
+            if (skipped > 0) "Не найдено пригодных записей: проверьте URL и пароль в строках CSV."
+            else "В CSV-файле нет записей для импорта."
+        }
+        require(imported.size <= MAX_ROWS) { "Превышен лимит записей: $MAX_ROWS" }
+        return Result(imported, skipped, delimiter)
+    }
+
+    private fun roleForHeader(header: String): String? = when (header) {
+        // Item name / title.
+        "name", "title", "label", "sitename", "websitename", "название", "названиесайта", "имя" -> "title"
+        // Site / relying-party origin. Firefox exports hostname information in url.
+        "url", "site", "website", "loginuri", "uri", "origin", "hostname", "domain", "address", "siteaddress", "urlorpackage", "urlсайта", "urlсайтаилипакет", "адрес", "адрессайта", "ссылка", "сайт", "сайтилиприложение", "сайтилприложение", "сайтилпакет" -> "site"
+        // Login identifiers.
+        "username", "loginusername", "login", "user", "userid", "email", "account", "user_name", "логин" -> "username"
+        // Secret.
+        "password", "loginpassword", "pass", "passwd", "пароль" -> "password"
+        // Free-form notes / extra data.
+        "note", "notes", "extra", "comment", "comments", "description", "заметка" -> "note"
+        // 2FA / OTP.
+        "totp", "logintotp", "totpsecret", "otp", "otpauth", "otpauthurl", "otp_auth", "секретtotp", "секрет2fa" -> "totp"
+        // Grouping.
+        "folder", "foldername", "group", "grouping", "tags", "папка" -> "folder"
+        "collection", "collectionname", "коллекция" -> "collection"
+        // KeyNode-specific type marker.
+        "type", "entrytype", "recordtype", "типзаписи" -> "type"
+        else -> null
+    }
+
+    private fun normalizeHeader(raw: String): String = raw
+        .removePrefix("\uFEFF")
+        .trim()
+        .lowercase(Locale.ROOT)
+        .replace(Regex("[^a-z0-9а-яё]"), "")
+
+    private fun titleFromSite(site: String, rowNumber: Int): String {
+        val value = site.trim()
+        if (value.startsWith("package:", ignoreCase = true)) return value.substringAfter(':').ifBlank { "Приложение $rowNumber" }
+        val withScheme = if (value.contains("://")) value else "https://$value"
+        val host = runCatching { java.net.URI(withScheme).host }.getOrNull()
+            ?.removePrefix("www.")
+            ?.takeIf { it.isNotBlank() }
+        return host ?: "Импортированная запись $rowNumber"
+    }
+
+    private fun decode(bytes: ByteArray): String {
+        return when {
+            bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() ->
+                String(bytes, 3, bytes.size - 3, StandardCharsets.UTF_8)
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() ->
+                String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16LE)
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() ->
+                String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
+            else -> try {
+                StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes)).toString()
+            } catch (_: CharacterCodingException) {
+                // Some legacy Windows CSV exports use the current ANSI code page.
+                val western = Charset.forName("windows-1252").decode(ByteBuffer.wrap(bytes)).toString()
+                val cyrillic = Charset.forName("windows-1251").decode(ByteBuffer.wrap(bytes)).toString()
+                if (cyrillic.count { it in 'А'..'я' || it == 'Ё' || it == 'ё' } >
+                    western.count { it in 'А'..'я' || it == 'Ё' || it == 'ё' }) cyrillic else western
+            }
+        }
+    }
+
+    private fun detectDelimiter(text: String): Char {
+        val candidates = listOf(',', ';', '\t')
+        val counts = candidates.associateWith { delimiter -> countDelimiterInFirstRecord(text, delimiter) }
+        return candidates.maxByOrNull { counts[it] ?: 0 }?.takeIf { (counts[it] ?: 0) > 0 } ?: ','
+    }
+
+    private fun countDelimiterInFirstRecord(text: String, delimiter: Char): Int {
+        var inQuotes = false
+        var count = 0
+        var index = 0
+        while (index < text.length) {
+            val char = text[index]
+            when {
+                char == '"' && inQuotes && index + 1 < text.length && text[index + 1] == '"' -> index++
+                char == '"' -> inQuotes = !inQuotes
+                !inQuotes && (char == '\n' || char == '\r') -> return count
+                !inQuotes && char == delimiter -> count++
+            }
+            index++
+        }
+        return count
+    }
+
+    /** RFC 4180-compatible parser: escaped quotes, CRLF and quoted newlines are supported. */
+    private fun parseRecords(text: String, delimiter: Char): List<List<String>> {
+        val records = mutableListOf<List<String>>()
+        val row = mutableListOf<String>()
+        val field = StringBuilder()
+        var inQuotes = false
+        var fieldStarted = false
+        var index = 0
+
+        fun finishField() {
+            row += field.toString()
+            field.setLength(0)
+            fieldStarted = false
+        }
+        fun finishRecord() {
+            finishField()
+            if (row.any { it.isNotEmpty() }) records += row.toList()
+            row.clear()
+        }
+
+        while (index < text.length) {
+            val char = text[index]
+            when {
+                char == '"' && inQuotes && index + 1 < text.length && text[index + 1] == '"' -> {
+                    field.append('"')
+                    index++
+                }
+                char == '"' && !inQuotes && !fieldStarted -> {
+                    inQuotes = true
+                    fieldStarted = true
+                }
+                char == '"' && inQuotes -> inQuotes = false
+                char == delimiter && !inQuotes -> finishField()
+                (char == '\n' || char == '\r') && !inQuotes -> {
+                    finishRecord()
+                    if (char == '\r' && index + 1 < text.length && text[index + 1] == '\n') index++
+                }
+                else -> {
+                    field.append(char)
+                    fieldStarted = true
+                }
+            }
+            require(field.length <= MAX_FIELD_CHARS) { "В CSV найдено слишком длинное значение" }
+            index++
+        }
+        require(!inQuotes) { "CSV-файл содержит незакрытое поле в кавычках" }
+        if (field.isNotEmpty() || row.isNotEmpty()) finishRecord()
+        return records
+    }
+}

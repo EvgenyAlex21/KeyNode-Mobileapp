@@ -2,7 +2,9 @@ package com.keynode.app
 
 import org.w3c.dom.Element
 import javax.xml.parsers.DocumentBuilderFactory
+import org.xml.sax.InputSource
 import java.io.ByteArrayInputStream
+import java.io.StringReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -12,7 +14,8 @@ import java.util.zip.ZipOutputStream
 
 /** Minimal OOXML .xlsx reader/writer. Uses inline strings, so there is no sharedStrings part. */
 object ExcelWorkbook {
-    val headers = listOf("Название", "URL или пакет", "Логин", "Пароль", "Заметка", "Секрет TOTP", "Тип записи", "Папка", "Коллекция")
+    // Stable English column names are required for interoperability with password managers.
+    val headers = listOf("name", "url", "username", "password", "note", "totp_secret", "entry_type", "folder", "collection")
     private const val MAX_ROWS = 5_000
     private const val MAX_CELL_CHARS = 32_767
     private const val MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
@@ -100,52 +103,72 @@ object ExcelWorkbook {
         require(rows.isNotEmpty()) { "Лист Excel пуст" }
 
         val headerRow = rows.first()
-        val columnCount = when (headerRow.keys.maxOrNull()?.plus(1)) {
-            5 -> 5 // legacy 1.0–1.4 workbooks
-            6 -> 6 // legacy 1.5–1.6 workbooks
-            7 -> 7 // legacy 1.7.0 format with secure notes
-            9 -> 9 // current format with folders and collections
-            else -> throw IllegalArgumentException("Ожидается 5, 6, 7 или 9 столбцов фиксированного формата KeyNode")
+        require(headerRow.isNotEmpty()) { "В первой строке XLSX нет заголовков" }
+        val columns = linkedMapOf<String, Int>()
+        headerRow.toSortedMap().forEach { (index, rawHeader) ->
+            val role = headerRole(rawHeader) ?: return@forEach
+            require(columns.put(role, index) == null) { "В заголовке повторяется столбец $role" }
         }
-        require(headerRow.keys.all { it in 0 until columnCount }) { "В заголовке обнаружены лишние столбцы" }
-        val actualHeaders = (0 until columnCount).map { headerRow[it].orEmpty() }
-        require(actualHeaders == headers.take(columnCount)) {
-            "Неверные заголовки первой строки. Ожидаются: ${headers.take(columnCount).joinToString("; ")}"
-        }
+        require("title" in columns) { "Не найден обязательный столбец name / title" }
         require(rows.size - 1 <= MAX_ROWS) { "Превышен лимит записей: $MAX_ROWS" }
 
-        return rows.drop(1).mapIndexed { index, row ->
+        fun value(row: Map<Int, String>, role: String): String = columns[role]?.let { row[it].orEmpty() }.orEmpty()
+
+        return rows.drop(1).mapIndexedNotNull { index, row ->
             val sheetRow = index + 2
-            require(row.keys.all { it in 0 until columnCount }) { "Строка $sheetRow: обнаружены лишние столбцы" }
-            val values = (0 until columnCount).map { row[it].orEmpty() }
+            require(row.keys.all { it in 0..63 }) { "Строка $sheetRow: обнаружены недопустимые столбцы" }
+            val values = row.values
             require(values.all { it.length <= MAX_CELL_CHARS }) { "Строка $sheetRow: превышен лимит Excel в $MAX_CELL_CHARS символов на ячейку" }
-            require(values[0].isNotBlank()) { "Строка $sheetRow: не заполнено название" }
-            val type = when (values.getOrElse(6) { "LOGIN" }.ifBlank { "LOGIN" }) {
-                "LOGIN" -> EntryType.LOGIN
-                "SECURE_NOTE" -> EntryType.SECURE_NOTE
+            if (row.values.all { it.isBlank() }) return@mapIndexedNotNull null
+            val title = value(row, "title").trim()
+            require(title.isNotBlank()) { "Строка $sheetRow: не заполнено название" }
+            val typeRaw = value(row, "type").ifBlank { "LOGIN" }.trim().uppercase()
+            val type = when (typeRaw.replace('-', '_').replace(' ', '_')) {
+                "LOGIN", "PASSWORD", "CREDENTIAL" -> EntryType.LOGIN
+                "SECURE_NOTE", "SECURENOTE", "NOTE" -> EntryType.SECURE_NOTE
                 else -> throw IllegalArgumentException("Строка $sheetRow: неизвестный тип записи (допустимо LOGIN или SECURE_NOTE)")
             }
-            val totp = values.getOrElse(5) { "" }.let { raw ->
-                if (raw.isBlank()) "" else TotpGenerator.extractSecret(raw)
-            }
+            val site = value(row, "site")
+            val username = value(row, "username")
+            val password = value(row, "password")
+            val note = value(row, "note")
+            val rawTotp = value(row, "totp")
+            val totp = rawTotp.let { raw -> if (raw.isBlank()) "" else TotpGenerator.extractSecret(raw) }
             when (type) {
                 EntryType.LOGIN -> {
-                    require(values[1].isNotBlank()) { "Строка $sheetRow: не заполнен URL или пакет приложения" }
-                    require(values[2].isNotBlank()) { "Строка $sheetRow: не заполнен логин" }
-                    require(values[3].isNotBlank()) { "Строка $sheetRow: не заполнен пароль" }
+                    require(site.isNotBlank()) { "Строка $sheetRow: не заполнен URL или пакет приложения" }
+                    require(password.isNotBlank()) { "Строка $sheetRow: не заполнен пароль" }
+                    // Usernames are optional in KeyNode and may be empty in browser exports.
                 }
                 EntryType.SECURE_NOTE -> {
-                    require(values[4].isNotBlank()) { "Строка $sheetRow: не заполнено содержимое защищённой заметки" }
-                    require(values[1].isBlank() && values[2].isBlank() && values[3].isBlank() && totp.isBlank()) {
+                    require(note.isNotBlank()) { "Строка $sheetRow: не заполнено содержимое защищённой заметки" }
+                    require(site.isBlank() && username.isBlank() && password.isBlank() && totp.isBlank()) {
                         "Строка $sheetRow: поля URL, логин, пароль и TOTP должны быть пустыми у защищённой заметки"
                     }
                 }
             }
             Entry(
-                title = values[0], site = values[1], username = values[2],
-                password = values[3], note = values[4], totpSecret = totp, type = type,
-                folderName = values.getOrElse(7) { "" }, collectionName = values.getOrElse(8) { "" }
+                title = title, site = site, username = username,
+                password = password, note = note, totpSecret = totp, type = type,
+                folderName = value(row, "folder"), collectionName = value(row, "collection")
             )
+        }
+    }
+
+    private fun headerRole(raw: String): String? {
+        val key = raw.trim().lowercase()
+            .replace(Regex("[^a-z0-9а-яё]"), "")
+        return when (key) {
+            "name", "title", "label", "название", "названиесайта", "имя" -> "title"
+            "url", "site", "website", "loginuri", "uri", "origin", "hostname", "domain", "address", "siteaddress", "urlorpackage", "urlсайта", "urlсайтаилипакет", "адрес", "адрессайта", "ссылка", "сайт", "сайтилиприложение", "сайтилприложение", "urlилипакет", "сайтилпакет" -> "site"
+            "username", "loginusername", "login", "user", "userid", "email", "account", "логин" -> "username"
+            "password", "loginpassword", "pass", "passwd", "пароль" -> "password"
+            "note", "notes", "extra", "comment", "comments", "description", "заметка" -> "note"
+            "totp", "logintotp", "totpsecret", "otp", "otpauth", "otpauthurl", "секретtotp", "секрет2fa" -> "totp"
+            "type", "entrytype", "recordtype", "типзаписи" -> "type"
+            "folder", "foldername", "group", "grouping", "tags", "папка" -> "folder"
+            "collection", "collectionname", "коллекция" -> "collection"
+            else -> null
         }
     }
 
@@ -239,14 +262,47 @@ object ExcelWorkbook {
     }
 
     private fun parseXml(bytes: ByteArray): org.w3c.dom.Document {
+        // Android's bundled XML parser does not expose every Apache Xerces feature. Calling
+        // disallow-doctype-decl therefore fails on some devices. Reject DTD/entity declarations
+        // before parsing and use a resolver that never loads external resources instead.
+        val xmlText = decodeXmlForSecurityCheck(bytes)
+        require(!Regex("(?is)<!\\s*(?:DOCTYPE|ENTITY)\\b").containsMatchIn(xmlText)) {
+            "DTD и XML-сущности в XLSX запрещены"
+        }
         val factory = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = true
             isExpandEntityReferences = false
-            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            setFeature("http://xml.org/sax/features/external-general-entities", false)
-            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+            runCatching { isXIncludeAware = false }
         }
-        return factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
+        val builder = factory.newDocumentBuilder()
+        builder.setEntityResolver { _, _ -> InputSource(StringReader("")) }
+        return builder.parse(ByteArrayInputStream(bytes))
+    }
+
+    private fun decodeXmlForSecurityCheck(bytes: ByteArray): String {
+        return when {
+            bytes.size >= 4 && bytes[0] == 0x00.toByte() && bytes[1] == 0x00.toByte() &&
+                bytes[2] == 0xFE.toByte() && bytes[3] == 0xFF.toByte() ->
+                String(bytes, 4, bytes.size - 4, java.nio.charset.Charset.forName("UTF-32BE"))
+            bytes.size >= 4 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() &&
+                bytes[2] == 0x00.toByte() && bytes[3] == 0x00.toByte() ->
+                String(bytes, 4, bytes.size - 4, java.nio.charset.Charset.forName("UTF-32LE"))
+            bytes.size >= 4 && bytes[0] == 0.toByte() && bytes[1] == 0.toByte() &&
+                bytes[2] == 0.toByte() && bytes[3] == '<'.code.toByte() ->
+                String(bytes, java.nio.charset.Charset.forName("UTF-32BE"))
+            bytes.size >= 4 && bytes[0] == '<'.code.toByte() && bytes[1] == 0.toByte() &&
+                bytes[2] == 0.toByte() && bytes[3] == 0.toByte() ->
+                String(bytes, java.nio.charset.Charset.forName("UTF-32LE"))
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() ->
+                String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() ->
+                String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+            bytes.size >= 4 && bytes[0] == 0.toByte() && bytes[1] == '<'.code.toByte() ->
+                String(bytes, Charsets.UTF_16BE)
+            bytes.size >= 4 && bytes[0] == '<'.code.toByte() && bytes[1] == 0.toByte() ->
+                String(bytes, Charsets.UTF_16LE)
+            else -> String(bytes, Charsets.UTF_8)
+        }
     }
 
     private fun columnIndex(reference: String): Int? {
