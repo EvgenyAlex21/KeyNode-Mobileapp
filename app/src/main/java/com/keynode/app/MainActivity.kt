@@ -2366,11 +2366,11 @@ private fun VaultContent(
                     ) {
                         Icon(Icons.Default.Security, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Аудит ($auditCount)")
+                        Text("Аудит")
                     }
                     OutlinedButton(
                         onClick = onManageGroups,
-                        modifier = Modifier.height(48.dp),
+                        modifier = Modifier.weight(1f).height(48.dp),
                         shape = RoundedCornerShape(16.dp)
                     ) {
                         Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp))

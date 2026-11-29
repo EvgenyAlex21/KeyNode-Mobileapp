@@ -189,7 +189,7 @@ class AutofillAuthActivity : FragmentActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val candidate = s?.toString().orEmpty()
-                val valid = candidate.length in 4..8 && candidate.all(Char::isDigit)
+                val valid = candidate.length in 6..8 && candidate.all(Char::isDigit)
                 validationText.text = if (valid) "✓" else tr("PIN-код")
                 validationText.setTextColor(getColor(if (valid) android.R.color.holo_green_dark else android.R.color.holo_red_dark))
             }
@@ -206,7 +206,7 @@ class AutofillAuthActivity : FragmentActivity() {
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val pin = input.text?.toString().orEmpty()
-                if (pin.length !in 4..8 || pin.any { !it.isDigit() }) {
+                if (pin.length !in 6..8 || pin.any { !it.isDigit() }) {
                     validationText.text = tr("Введите PIN-код")
                     validationText.setTextColor(getColor(android.R.color.holo_red_dark))
                     input.requestFocus()

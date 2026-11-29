@@ -6,6 +6,7 @@ gradleBuild/
 out/
 local.properties
 captures/
+app/release
 .externalNativeBuild/
 .cxx/
 *.apk

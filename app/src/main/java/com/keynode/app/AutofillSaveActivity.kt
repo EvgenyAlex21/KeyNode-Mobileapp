@@ -99,7 +99,9 @@ class AutofillSaveActivity : FragmentActivity() {
             it.type == EntryType.LOGIN && CredentialMatcher.matches(it.site, CredentialMatcher.hostOf(site), null) && it.username == username
         }
         if (existing != null) {
-            vault.save(existing.copy(title = title, password = password))
+            if (existing.password != password || existing.title != title) {
+                vault.save(existing.copy(title = title, password = password))
+            }
         } else {
             vault.save(Entry(title = title, site = site, username = username, password = password))
         }

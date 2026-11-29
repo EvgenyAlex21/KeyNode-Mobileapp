@@ -161,7 +161,9 @@ internal object PendingAutofillSaveStore {
                         it.type == EntryType.LOGIN && CredentialMatcher.matches(it.site, CredentialMatcher.hostOf(pending.site), null) && it.username == pending.username
                     }
                     if (existing != null) {
-                        vault.save(existing.copy(title = pending.title, password = pending.password))
+                        if (existing.password != pending.password || existing.title != pending.title) {
+                            vault.save(existing.copy(title = pending.title, password = pending.password))
+                        }
                     } else {
                         vault.save(Entry(title = pending.title, site = pending.site, username = pending.username, password = pending.password))
                     }
