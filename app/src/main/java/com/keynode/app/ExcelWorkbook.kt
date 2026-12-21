@@ -138,18 +138,21 @@ object ExcelWorkbook {
             if (row.values.all { it.isBlank() }) return@mapIndexedNotNull null
             val title = value(row, "title").trim()
             require(title.isNotBlank()) { "Строка $sheetRow: не заполнено название" }
-            val typeRaw = value(row, "type").ifBlank { "LOGIN" }.trim().uppercase()
-            val type = when (typeRaw.replace('-', '_').replace(' ', '_')) {
-                "LOGIN", "PASSWORD", "CREDENTIAL" -> EntryType.LOGIN
-                "SECURE_NOTE", "SECURENOTE", "NOTE" -> EntryType.SECURE_NOTE
-                else -> throw IllegalArgumentException("Строка $sheetRow: неизвестный тип записи (допустимо LOGIN или SECURE_NOTE)")
-            }
+            val typeRaw = value(row, "type").trim().uppercase()
             val site = value(row, "site")
             val username = value(row, "username")
             val password = value(row, "password")
             val note = value(row, "note")
             val rawTotp = value(row, "totp")
-            val totp = rawTotp.let { raw -> if (raw.isBlank()) "" else TotpGenerator.extractSecret(raw) }
+            val type = if (typeRaw.isBlank() && password.isBlank() && rawTotp.isNotBlank()) {
+                EntryType.AUTHENTICATOR
+            } else when (typeRaw.ifBlank { "LOGIN" }.replace('-', '_').replace(' ', '_')) {
+                "LOGIN", "PASSWORD", "CREDENTIAL" -> EntryType.LOGIN
+                "SECURE_NOTE", "SECURENOTE", "NOTE" -> EntryType.SECURE_NOTE
+                "AUTHENTICATOR", "TOTP", "2FA", "OTP", "TWO_FACTOR", "TWO_FACTOR_AUTHENTICATOR" -> EntryType.AUTHENTICATOR
+                else -> throw IllegalArgumentException("Строка $sheetRow: неизвестный тип записи (допустимо LOGIN, SECURE_NOTE или AUTHENTICATOR)")
+            }
+            val totp = rawTotp.let { raw -> if (raw.isBlank()) "" else TotpGenerator.normalizeForStorage(raw) }
             when (type) {
                 EntryType.LOGIN -> {
                     require(site.isNotBlank()) { "Строка $sheetRow: не заполнен URL или пакет приложения" }
@@ -160,6 +163,10 @@ object ExcelWorkbook {
                     require(site.isBlank() && username.isBlank() && password.isBlank() && totp.isBlank()) {
                         "Строка $sheetRow: поля URL, логин, пароль и TOTP должны быть пустыми у защищённой заметки"
                     }
+                }
+                EntryType.AUTHENTICATOR -> {
+                    require(totp.isNotBlank()) { "Строка $sheetRow: не заполнен секрет TOTP" }
+                    require(password.isBlank()) { "Строка $sheetRow: у записи аутентификатора не должно быть поля пароля" }
                 }
             }
             Entry(
@@ -179,7 +186,7 @@ object ExcelWorkbook {
             "username", "loginusername", "login", "user", "userid", "email", "account", "логин" -> "username"
             "password", "loginpassword", "pass", "passwd", "пароль" -> "password"
             "note", "notes", "extra", "comment", "comments", "description", "заметка" -> "note"
-            "totp", "logintotp", "totpsecret", "otp", "otpauth", "otpauthurl", "секретtotp", "секрет2fa" -> "totp"
+            "totp", "logintotp", "totpsecret", "totpsecretkey", "otp", "otpsecret", "otpkey", "otpauth", "otpauthurl", "otpauthuri", "2fa", "2fasecret", "2facode", "2fatoken", "twofactor", "twofactorsecret", "twofactorcode", "twofactortoken", "authenticationcode", "2фасекрет", "2факод", "2фа", "секретtotp", "секрет2fa", "код2fa", "2faкод", "ключ2fa", "одноразовыйкод", "код2ф", "секрет2ф" -> "totp"
             "type", "entrytype", "recordtype", "типзаписи" -> "type"
             "folder", "foldername", "group", "grouping", "tags", "папка" -> "folder"
             "collection", "collectionname", "коллекция" -> "collection"

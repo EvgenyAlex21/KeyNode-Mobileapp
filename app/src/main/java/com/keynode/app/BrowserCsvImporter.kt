@@ -34,11 +34,11 @@ object BrowserCsvImporter {
                 "В CSV повторяется столбец «$role». Удалите дублирующий столбец и повторите импорт."
             }
         }
-        require("site" in columns || "note" in columns) {
-            "Не найден столбец URL или notes. Поддерживаются url, website, login_uri и notes."
+        require("site" in columns || "note" in columns || "totp" in columns) {
+            "Не найден столбец URL, notes или TOTP. Поддерживаются url, website, login_uri, notes и 2FA."
         }
-        require("password" in columns || "note" in columns) {
-            "Не найден столбец password / login_password или notes."
+        require("password" in columns || "note" in columns || "totp" in columns) {
+            "Не найден столбец password / login_password, notes или 2FA."
         }
 
         var skipped = 0
@@ -55,8 +55,11 @@ object BrowserCsvImporter {
             val site = value("site")
             val password = value("password")
             val explicitType = value("type").uppercase(Locale.ROOT).replace('-', '_').replace(' ', '_')
-            val isNote = explicitType in setOf("NOTE", "SECURE_NOTE", "SECURENOTE", "SECURE_NOTES")
             val rawNote = value("note")
+            val rawTotp = value("totp")
+            val isNote = explicitType in setOf("NOTE", "SECURE_NOTE", "SECURENOTE", "SECURE_NOTES")
+            val isAuthenticator = explicitType in setOf("AUTHENTICATOR", "TOTP", "2FA", "OTP", "TWO_FACTOR", "TWO_FACTOR_AUTHENTICATOR") ||
+                (explicitType.isBlank() && password.isBlank() && rawTotp.isNotBlank())
             if (isNote) {
                 if (rawNote.isBlank()) {
                     skipped += 1
@@ -71,16 +74,41 @@ object BrowserCsvImporter {
                 )
                 return@forEachIndexed
             }
+
+            val username = value("username")
+            if (isAuthenticator) {
+                require(rawTotp.isNotBlank()) { "Строка ${rowIndex + 2}: у записи 2FA отсутствует секрет TOTP" }
+                val normalizedTotp = try {
+                    TotpGenerator.normalizeForStorage(rawTotp)
+                } catch (error: Throwable) {
+                    throw IllegalArgumentException("Строка ${rowIndex + 2}: некорректный секрет 2FA: ${error.message}", error)
+                }
+                val provisioning = TotpGenerator.parse(normalizedTotp)
+                val title = value("title").ifBlank {
+                    listOf(provisioning.issuer, provisioning.account).filter { it.isNotBlank() }
+                        .joinToString(" — ").ifBlank { site.ifBlank { "Аутентификатор ${rowIndex + 1}" } }
+                }
+                imported += Entry(
+                    title = title,
+                    site = site.ifBlank { provisioning.issuer },
+                    username = username.ifBlank { provisioning.account },
+                    note = rawNote,
+                    totpSecret = normalizedTotp,
+                    type = EntryType.AUTHENTICATOR,
+                    folderName = value("folder"),
+                    collectionName = value("collection")
+                )
+                return@forEachIndexed
+            }
+
             if (site.isBlank() || password.isBlank()) {
                 skipped += 1
                 return@forEachIndexed
             }
 
             val title = value("title").ifBlank { titleFromSite(site, rowIndex + 1) }
-            val username = value("username")
-            val rawTotp = value("totp")
             val totp = if (rawTotp.isBlank()) "" else runCatching {
-                TotpGenerator.extractSecret(rawTotp)
+                TotpGenerator.normalizeForStorage(rawTotp)
             }.getOrDefault("")
             val note = buildString {
                 append(rawNote)
@@ -115,7 +143,7 @@ object BrowserCsvImporter {
         "username", "loginusername", "login", "user", "userid", "email", "account", "user_name", "логин" -> "username"
         "password", "loginpassword", "pass", "passwd", "пароль" -> "password"
         "note", "notes", "extra", "comment", "comments", "description", "заметка" -> "note"
-        "totp", "logintotp", "totpsecret", "otp", "otpauth", "otpauthurl", "otp_auth", "секретtotp", "секрет2fa" -> "totp"
+        "totp", "logintotp", "totpsecret", "totpsecretkey", "otp", "otpsecret", "otpkey", "otpauth", "otpauthurl", "otpauthuri", "otp_auth", "2fa", "2fasecret", "2facode", "2fatoken", "twofactor", "twofactorsecret", "twofactorcode", "twofactortoken", "authenticationcode", "2фасекрет", "2факод", "2фа", "секретtotp", "секрет2fa", "код2fa", "2faкод", "ключ2fa", "одноразовыйкод", "код2ф", "секрет2ф" -> "totp"
         "folder", "foldername", "group", "grouping", "tags", "папка" -> "folder"
         "collection", "collectionname", "коллекция" -> "collection"
         "type", "entrytype", "recordtype", "типзаписи" -> "type"

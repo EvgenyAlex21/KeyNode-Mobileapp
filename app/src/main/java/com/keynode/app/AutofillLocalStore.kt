@@ -12,7 +12,6 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Encrypted, password-free index used only to present matching account labels before unlock. */
 internal object AutofillIndexStore {
     data class Item(val id: Long, val title: String, val site: String, val username: String)
 
@@ -120,11 +119,6 @@ internal object AutofillIndexStore {
     }
 }
 
-/**
- * Saves accepted Android Autofill entries without forcing a PIN/biometric prompt.
- * If the vault is locked, entries are queued as AES-GCM ciphertext under Android Keystore
- * and merged into the vault after the next successful unlock.
- */
 internal object PendingAutofillSaveStore {
     data class Pending(
         val profile: String,
@@ -187,7 +181,6 @@ internal object PendingAutofillSaveStore {
             val remaining = readAll(context).filterNot { it.profile == normalized }
             writeAll(context, remaining)
         } catch (_: Exception) {
-            // A corrupted queue must not retain orphaned secrets after profile deletion.
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).commit()
         } finally {
             AutofillIndexStore.clear(context, normalized)

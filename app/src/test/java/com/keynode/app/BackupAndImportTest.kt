@@ -155,6 +155,36 @@ class BackupAndImportTest {
     }
 
     @Test
+    fun authenticatorEntriesRoundTripThroughWorkbookAndKeepOtpUriMetadata() {
+        val uri = "otpauth://totp/Example%20Service:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example%20Service&algorithm=SHA256&digits=8&period=45"
+        val entry = Entry(
+            title = "Example Service",
+            site = "Example Service",
+            username = "alice@example.com",
+            totpSecret = uri,
+            type = EntryType.AUTHENTICATOR
+        )
+        val bytes = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(entry), it) }.toByteArray()
+        assertEquals(entry, ExcelWorkbook.read(ByteArrayInputStream(bytes)).single())
+    }
+
+    @Test
+    fun authenticatorImportRejectsMissingTotpSecret() {
+        val entry = Entry(
+            title = "Example Service",
+            totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            type = EntryType.AUTHENTICATOR
+        )
+        val source = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(entry), it) }.toByteArray()
+        val invalid = rewriteSheet(source) { sheet ->
+            Regex("<c r=\"F\d+\"[^>]*>.*?</c>").replace(sheet, "")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ExcelWorkbook.read(ByteArrayInputStream(invalid))
+        }
+    }
+
+    @Test
     fun secureNotesRoundTripThroughNewSevenColumnWorkbook() {
         val note = Entry(title = "Коды восстановления", note = "Секретная строка\nвторая строка", type = EntryType.SECURE_NOTE)
         val bytes = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(note), it) }.toByteArray()
@@ -176,10 +206,94 @@ class BackupAndImportTest {
         val login = Entry(title = "Test", site = "https://example.org", username = "u", password = "p")
         val source = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(login), it) }.toByteArray()
         val invalid = rewriteSheet(source) { it.replace("LOGIN</t>", "SECURE_NOTE</t>") }
-        // The row still contains URL/login/password, while its type now claims SECURE_NOTE.
         assertThrows(IllegalArgumentException::class.java) {
             ExcelWorkbook.read(ByteArrayInputStream(invalid))
         }
+    }
+
+
+    @Test
+    fun legacyExcelTwoFactorHeaderIsRecognized() {
+        val login = Entry(
+            title = "Mail", site = "https://mail.example", username = "alice", password = "secret",
+            totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        )
+        val source = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(login), it) }.toByteArray()
+        val legacy = rewriteSheet(source) { it.replace(">totp_secret</t>", ">2FA secret</t>") }
+        assertEquals(login, ExcelWorkbook.read(ByteArrayInputStream(legacy)).single())
+    }
+
+    @Test
+    fun legacyExcelInfersStandaloneAuthenticatorWhenEntryTypeColumnIsMissing() {
+        val authenticator = Entry(
+            title = "Mail — alice@example.com", site = "Mail", username = "alice@example.com",
+            totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", type = EntryType.AUTHENTICATOR
+        )
+        val source = ByteArrayOutputStream().also { ExcelWorkbook.write(listOf(authenticator), it) }.toByteArray()
+        val legacy = rewriteSheet(source) { sheet ->
+            Regex("<c r=\"G\\d+\"[^>]*>.*?</c>").replace(sheet, "")
+        }
+        val restored = ExcelWorkbook.read(ByteArrayInputStream(legacy)).single()
+        assertEquals(EntryType.AUTHENTICATOR, restored.type)
+        assertEquals(authenticator.totpSecret, restored.totpSecret)
+    }
+
+    @Test
+    fun csvRoundTripPreservesLoginsNotesAndStandalone2fa() {
+        val uri = "otpauth://totp/Example%20Service:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example%20Service&algorithm=SHA256&digits=8&period=45"
+        val entries = listOf(
+            Entry(title = "Почта", site = "https://mail.example", username = "alice", password = "p@ss,word", note = "строка 1\nстрока 2", totpSecret = uri),
+            Entry(title = "Коды восстановления", note = "keep me", type = EntryType.SECURE_NOTE),
+            Entry(title = "My 2FA", site = "Example Service", username = "alice@example.com", totpSecret = uri, type = EntryType.AUTHENTICATOR)
+        )
+        val csv = PasswordCsvExporter.toByteArray(entries)
+        val restored = BrowserCsvImporter.read(csv).entries
+        assertEquals(entries, restored)
+    }
+
+    @Test
+    fun zipRoundTripPreservesStandalone2faRecords() {
+        val entries = listOf(
+            Entry(title = "GitHub", site = "GitHub", username = "alice", totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", type = EntryType.AUTHENTICATOR),
+            Entry(title = "Mail", site = "https://mail.example", username = "alice", password = "secret", totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        )
+        val zipBytes = PasswordCsvArchiveExporter.toByteArray(entries)
+        val csv = PasswordCsvArchiveImporter.extractPasswordsCsv(zipBytes) ?: error("passwords.csv not found")
+        assertEquals(entries, BrowserCsvImporter.read(csv).entries)
+    }
+
+    @Test
+    fun legacyImportMergesExistingTwoFactorSecretsInsteadOfDroppingThem() {
+        val oldLogin = Entry(
+            id = 1L, title = "Mail", site = "https://mail.example", username = "alice", password = "old-pass",
+            totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        )
+        val oldAuthenticator = Entry(
+            id = 2L, title = "GitHub", site = "GitHub", username = "alice",
+            totpSecret = "JBSWY3DPEHPK3PXP", type = EntryType.AUTHENTICATOR
+        )
+        val oldExport = listOf(Entry(title = "Mail", site = "https://mail.example", username = "alice", password = "new-pass"))
+        val merged = EntryImportMerge.preserveTwoFactor(oldExport, listOf(oldLogin, oldAuthenticator))
+        assertEquals(2, merged.size)
+        assertEquals("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", merged.first().totpSecret)
+        assertEquals(oldAuthenticator, merged.last())
+    }
+
+
+    @Test
+    fun authenticatorIdentityDoesNotDependOnDisplayTitle() {
+        val existing = Entry(
+            title = "Old custom title", site = "Example Service", username = "alice@example.com",
+            totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", type = EntryType.AUTHENTICATOR
+        )
+        val imported = Entry(
+            title = "Example Service — alice@example.com", site = "Example Service", username = "alice@example.com",
+            totpSecret = "JBSWY3DPEHPK3PXP", type = EntryType.AUTHENTICATOR
+        )
+        assertEquals(EntryImportMerge.identityKey(existing), EntryImportMerge.identityKey(imported))
+        val merged = EntryImportMerge.preserveTwoFactor(listOf(imported), listOf(existing))
+        assertEquals(1, merged.size)
+        assertEquals(imported, merged.single())
     }
 
     private fun rewriteSheet(bytes: ByteArray, transform: (String) -> String): ByteArray {
@@ -218,8 +332,13 @@ class BackupAndImportTest {
             title = "Паспортные данные", site = "", username = "", password = "",
             note = "Заметка", type = EntryType.SECURE_NOTE, folderName = "Личное", collectionName = "Документы"
         )
+        val authenticator = Entry(
+            title = "Example Service", site = "Example Service", username = "alice@example.com",
+            totpSecret = "otpauth://totp/Example%20Service:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example%20Service&algorithm=SHA256&digits=8&period=45",
+            type = EntryType.AUTHENTICATOR
+        )
         val snapshot = VaultBackupArchive.Snapshot(
-            entries = listOf(entry), folders = listOf("Личное"), collections = listOf("Документы"),
+            entries = listOf(entry, authenticator), folders = listOf("Личное"), collections = listOf("Документы"),
             passkeys = emptyList(),
             attachments = listOf(VaultBackupArchive.Attachment(0, "scan.bin", "application/octet-stream", content.clone()))
         )
@@ -229,7 +348,7 @@ class BackupAndImportTest {
         val plain = EncryptedBackup.decryptBackup(encoded, "Strong passphrase".toCharArray())
         val restored = VaultBackupArchive.read(plain)
         try {
-            assertEquals(listOf(entry), restored.entries)
+            assertEquals(listOf(entry, authenticator), restored.entries)
             assertEquals(listOf("Личное"), restored.folders)
             assertEquals(listOf("Документы"), restored.collections)
             assertEquals("scan.bin", restored.attachments.single().fileName)

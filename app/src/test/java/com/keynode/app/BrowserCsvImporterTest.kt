@@ -8,14 +8,14 @@ class BrowserCsvImporterTest {
     @Test
     fun importsChromiumAndCometCsvWithOptionalUsernameAndQuotedFields() {
         val csv = """name,url,username,password,note
-"4PDA, форум",https://4pda.ru/forum/index.php,EvgenyBlack_007,qwerty123,"first line
+"4PDA, форум",https://4pda.ru/forum/index.php,Login_expl,qwerty123,"first line
 second line"
 ,https://example.org/login,,only-password,
 """.toByteArray(Charsets.UTF_8)
         val result = BrowserCsvImporter.read(csv)
         assertEquals(2, result.entries.size)
         assertEquals("4PDA, форум", result.entries[0].title)
-        assertEquals("EvgenyBlack_007", result.entries[0].username)
+        assertEquals("Login_expl", result.entries[0].username)
         assertEquals("first line\nsecond line", result.entries[0].note)
         assertEquals("", result.entries[1].username)
         assertEquals("example.org", result.entries[1].title)
@@ -39,7 +39,7 @@ https://example.net;alice;secret;;https://example.net/login;123
 Mail,https://mail.example,alice,pwd,mail account,otpauth://totp/Mail?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ,Personal
 """.toByteArray(Charsets.UTF_8)
         val entry = BrowserCsvImporter.read(csv).entries.single()
-        assertEquals("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", entry.totpSecret)
+        assertEquals("otpauth://totp/Mail?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", entry.totpSecret)
         assertEquals("Personal", entry.folderName)
         assertTrue(entry.note.contains("mail account"))
     }
@@ -56,7 +56,7 @@ Work,Mail,https://mail.example,alice,secret,otpauth://totp/Mail?secret=GEZDGNBVG
         assertEquals("alice", entry.username)
         assertEquals("secret", entry.password)
         assertEquals("Work", entry.folderName)
-        assertEquals("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", entry.totpSecret)
+        assertEquals("otpauth://totp/Mail?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", entry.totpSecret)
     }
 
 
@@ -96,4 +96,28 @@ Recovery codes,SECURE_NOTE,"codes are stored here",Personal,Important
             assertTrue(expected.message.orEmpty().contains("password"))
         }
     }
+    @Test
+    fun importsStandaloneAuthenticatorRecordsAndKeepsOtpUriMetadata() {
+        val uri = "otpauth://totp/Example%20Service:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example%20Service&algorithm=SHA256&digits=8&period=45"
+        val csv = """name,url,username,password,note,totp_secret,entry_type
+My custom label,Example Service,alice@example.com,,,"$uri",AUTHENTICATOR
+""".toByteArray(Charsets.UTF_8)
+        val entry = BrowserCsvImporter.read(csv).entries.single()
+        assertEquals(EntryType.AUTHENTICATOR, entry.type)
+        assertEquals("My custom label", entry.title)
+        assertEquals("Example Service", entry.site)
+        assertEquals("alice@example.com", entry.username)
+        assertEquals(uri, entry.totpSecret)
+    }
+
+    @Test
+    fun infersLegacyTotpOnlyCsvRowsWithoutEntryTypeAsAuthenticators() {
+        val csv = """name,url,username,password,2FA secret
+Example Service,Example Service,alice@example.com,,GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
+""".toByteArray(Charsets.UTF_8)
+        val entry = BrowserCsvImporter.read(csv).entries.single()
+        assertEquals(EntryType.AUTHENTICATOR, entry.type)
+        assertEquals("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", entry.totpSecret)
+    }
+
 }

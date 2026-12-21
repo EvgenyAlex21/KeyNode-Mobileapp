@@ -6,11 +6,6 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 
-/**
- * Compatibility endpoint for credentials already accepted by Android Autofill.
- * It does not show a second confirmation or open the vault master key: an already-open vault is updated directly,
- * otherwise the accepted payload is queued as AES-GCM ciphertext under Android Keystore.
- */
 class AutofillSaveActivity : FragmentActivity() {
     private lateinit var profile: String
     private var title: String = ""
@@ -49,9 +44,6 @@ class AutofillSaveActivity : FragmentActivity() {
         if (pinnedFingerprint != null && pinnedFingerprint != actualFingerprint) {
             return cancel("Подпись приложения изменилась. Сначала подтвердите источник через обычное автозаполнение KeyNode.")
         }
-        // This activity is only a compatibility endpoint for an accepted Autofill save flow.
-        // Android has already collected the user's consent before it launches this endpoint;
-        // never show a second KeyNode confirmation dialog here.
         saveWithoutAuthentication()
     }
 

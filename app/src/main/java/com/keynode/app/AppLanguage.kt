@@ -16,7 +16,6 @@ internal enum class KeyNodeLanguage(val code: String) {
 
 internal val LocalKeyNodeLanguage = staticCompositionLocalOf { KeyNodeLanguage.RUSSIAN }
 
-/** App-owned localization. The source language remains Russian for backward compatibility. */
 internal object AppLanguage {
     const val PREFERENCE_KEY = "ui_language"
 
@@ -35,7 +34,9 @@ internal object AppLanguage {
 
     private fun translateDynamic(value: String): String {
         val patterns = listOf(
+            Regex("^Запись «(.+)» будет удалена из защищённого хранилища\\.$") to "Entry “$1” will be deleted from the secure vault.",
             Regex("^Выбрано: (\\d+)$") to "Selected: $1",
+            Regex("^(\\d+) аккаунт(?:а|ов)?$") to "$1 accounts",
             Regex("^Аудит \\((\\d+)\\)$") to "Audit ($1)",
             Regex("^Папки · (\\d+)$") to "Folders · $1",
             Regex("^Коллекции · (\\d+)$") to "Collections · $1",
@@ -124,12 +125,35 @@ internal object AppLanguage {
             Regex("""^Сервис проверки паролей недоступен \(HTTP (\d+)\)$""") to "The password-check service is unavailable (HTTP $1)",
             Regex("""^Сайт (.+) не подтвердил связь с Android-приложением (.+) через Digital Asset Links$""") to "The website $1 did not verify its association with Android app $2 through Digital Asset Links",
             Regex("""^Не удалось проверить Digital Asset Links для (.+)$""") to "Could not verify Digital Asset Links for $1",
+            Regex("^Импорт Excel завершён: добавлено (\\d+), точных дубликатов пропущено (\\d+)\\. Существующие записи, папки, 2FA и вложения не затираются\\. XLSX не включает Passkeys и вложения\\.$") to "Excel import complete: $1 added, $2 exact duplicates skipped. Existing entries, folders, 2FA and attachments were preserved. XLSX does not include Passkeys or attachments.",
+            Regex("^Импорт браузерного ZIP завершён: добавлено (\\d+), точных дубликатов пропущено (\\d+), строк пропущено (\\d+)\\. Существующие записи и вложения сохранены\\.$") to "Browser ZIP import complete: $1 added, $2 exact duplicates skipped, $3 rows skipped. Existing entries and attachments were preserved.",
+            Regex("^Импорт CSV завершён: добавлено (\\d+), точных дубликатов пропущено (\\d+), строк пропущено (\\d+)\\. Существующие записи и вложения сохранены\\.$") to "CSV import complete: $1 added, $2 exact duplicates skipped, $3 rows skipped. Existing entries and attachments were preserved.",
+            Regex("^Импортировано записей из старой копии \\.kbx: добавлено (\\d+), точных дубликатов пропущено (\\d+)\\. Текущее хранилище сохранено\\.$") to "Imported entries from legacy .kbx backup: $1 added, $2 exact duplicates skipped. The current vault was preserved.",
+            Regex("^Новый код через (\\d+) с$") to "New code in $1 s",
+            Regex("^Блокировка: (\\d{2}):(\\d{2})$") to "Locked: $1:$2",
+            Regex("^Выбрано: (\\d+)$") to "Selected: $1",
+            
+            Regex("^Удалено записей: (\\d+)\\.$") to "Entries deleted: $1.",
+            Regex("^Папки · (\\d+)$") to "Folders · $1",
+            Regex("^Коллекции · (\\d+)$") to "Collections · $1",
+            Regex("^Сохранённые ключи · (\\d+)$") to "Saved keys · $1",
+            Regex("^Файл «(.+)» зашифрован и добавлен\\. Размер: ([0-9.,]+) КБ\\.$") to "File “$1” was encrypted and added. Size: $2 KB.",
+            Regex("^Экспорт (XLSX|CSV|ZIP) не выполнен: (.+)\\.$") to "$1 export failed: $2.",
+            Regex("^Не удалось прочитать QR-код: (.+)$") to "Could not read the QR code: $1",
+            Regex("^Неверный PIN\\. Осталось попыток: (\\d+)$") to "Incorrect PIN. Attempts remaining: $1",
+            Regex("^Создать (папку|коллекцию)$") to if (value.endsWith("папку")) "Create folder" else "Create collection",
+            Regex("^Удалить (.+)$") to "Delete $1",
+            Regex("^Создан (.+)$") to "Created $1",
+            Regex("^Не найдено совпадений: (\\d+) записей$") to "No matches found in $1 entries",
+            Regex("^Найденные совпадения · (\\d+)$") to "Matches found · $1",
+            Regex("^Показать все совпадения \\((\\d+)\\)$") to "Show all matches ($1)",
+            Regex("^Показать все проблемы \\((\\d+)\\)$") to "Show all issues ($1)",
+            Regex("^Через (\\d+) мин\\.$") to "After $1 min",
+            Regex("^(.+) КБ · (.+)$") to "$1 KB · $2",
         )
         patterns.forEach { (pattern, replacement) ->
             val result = pattern.replace(value, replacement)
             if (result != value) {
-                // Dynamic errors may embed another localized validation message. Translate any
-                // known Russian fragments in the generated English sentence as well.
                 var localized = result
                 translations.forEach { (source, target) ->
                     if (source.isNotEmpty() && source in localized) localized = localized.replace(source, target)
@@ -704,7 +728,60 @@ internal object AppLanguage {
         "Секрет должен быть Base32 или ссылкой otpauth://totp" to "The secret must be Base32 or an otpauth://totp link",
         "Биометрический ключ недоступен." to "The biometric key is unavailable.",
         "подготовка" to "preparation",
-        "записей в коллекции" to "entries in collection"
+        "записей в коллекции" to "entries in collection",
+        "В QR-коде нет данных. Введите секрет вручную." to "The QR code contains no data. Enter the secret manually.",
+        "Сканер QR-кодов недоступен. Вставьте ссылку otpauth://totp или Base32-секрет вручную." to "The QR scanner is unavailable. Paste an otpauth://totp link or Base32 secret manually.",
+        "Подготовка CSV" to "Preparing CSV",
+        "CSV-файл сохранён. Он содержит пароли и секреты 2FA в открытом виде; записи аутентификатора также включены. Храните файл безопасно." to "The CSV file was saved. It contains passwords and 2FA secrets in plain text, including authenticator entries. Store it securely.",
+        "Создание ZIP-архива" to "Creating ZIP archive",
+        "ZIP-архив сохранён: внутри passwords.csv с паролями и записями 2FA. Архив не зашифрован и не включает Passkeys и вложения." to "ZIP archive saved: it contains passwords.csv with passwords and 2FA entries. The archive is not encrypted and does not include Passkeys or attachments.",
+        "Экспортировать CSV" to "Export CSV",
+        "Экспортировать ZIP" to "Export ZIP",
+        "XLSX, CSV и ZIP не шифруются. CSV и ZIP содержат пароли и все секреты 2FA; ZIP включает passwords.csv. Эти форматы не содержат Passkeys и вложения. Для полной резервной копии используйте .kbx." to "XLSX, CSV and ZIP files are not encrypted. CSV and ZIP contain passwords and all 2FA secrets; ZIP includes passwords.csv. These formats do not contain Passkeys or attachments. Use .kbx for a full backup.",
+        "Аутентификатор" to "Authenticator",
+        "Сервисы и аккаунт" to "Services and account",
+        "Сервис и аккаунт" to "Service and account",
+        "Аккаунт" to "Account",
+        "аккаунт" to "account",
+        "аккаунтов" to "accounts",
+        "Одноразовые коды" to "One-time codes",
+        "Добавить код" to "Add code",
+        "Коды подтверждения" to "Verification codes",
+        "Добавляйте аккаунты через QR-код настройки 2FA или секретный ключ. Коды обновляются автоматически." to "Add accounts using a 2FA setup QR code or secret key. Codes update automatically.",
+        "Пока нет кодов 2FA" to "No 2FA codes yet",
+        "Нажмите +, чтобы добавить первый аккаунт" to "Tap + to add your first account",
+        "Удалить код?" to "Delete code?",
+        "Копировать одноразовый код" to "Copy one-time code",
+        "Проверьте секрет TOTP" to "Check the TOTP secret",
+        "Одноразовые коды 2FA" to "2FA one-time codes",
+        "Название 2FA *" to "2FA name *",
+        "Можно ввести вручную или заполнить сканированием QR-кода" to "Enter it manually or fill it by scanning a QR code",
+        "Укажите сервис и имя аккаунта, чтобы быстро находить нужный код." to "Enter the service and account name to quickly find the required code.",
+        "Сервис или сайт · необязательно" to "Service or website · optional",
+        "Например, GitHub или example.com" to "For example, GitHub or example.com",
+        "Аккаунт · необязательно" to "Account · optional",
+        "Email или имя пользователя" to "Email or username",
+        "Секрет одноразового кода" to "One-time code secret",
+        "Сканировать QR-код" to "Scan QR code",
+        "Base32-секрет или otpauth URI *" to "Base32 secret or otpauth URI *",
+        "JBSWY3DPEHPK3PXP или otpauth://totp/…" to "JBSWY3DPEHPK3PXP or otpauth://totp/…",
+        "Поле обязательно для записи аутентификатора" to "This field is required for an authenticator entry",
+        "Введите корректный Base32-секрет или ссылку otpauth://totp" to "Enter a valid Base32 secret or otpauth://totp link",
+        "Заметка · необязательно" to "Note · optional",
+        "QR-код распознан. Проверьте название и сохраните запись." to "QR code recognized. Check the name and save the entry.",
+        "QR-код не содержит корректный TOTP-секрет." to "The QR code does not contain a valid TOTP secret.",
+        "Добавьте TOTP-секрет или отсканируйте QR-код." to "Add a TOTP secret or scan a QR code.",
+        "Одноразовый код скопирован. Буфер обмена будет очищен через 30 секунд." to "One-time code copied. The clipboard will be cleared in 30 seconds.",
+        "Одноразовый код сохранён." to "One-time code saved.",
+        "Код аутентификатора удалён." to "Authenticator code deleted.",
+        "Новый аутентификатор" to "New authenticator",
+        "Проверьте секрет TOTP." to "Check the TOTP secret.",
+        "Отсканируйте QR-код, который сайт показывает при настройке приложения-аутентификатора, или вставьте Base32-секрет / ссылку otpauth://totp." to "Scan the QR code shown by the website when setting up an authenticator app, or paste a Base32 secret / otpauth://totp link.",
+        "✓ Секрет распознан. Поддерживаются SHA1/SHA256/SHA512, 6/8 цифр и период из URI" to "✓ Secret recognized. SHA1/SHA256/SHA512, 6/8 digits and the period from the URI are supported.",
+        "Секрет распознан. Поддерживаются SHA1/SHA256/SHA512, 6/8 цифр и период из URI" to "Secret recognized. SHA1/SHA256/SHA512, 6/8 digits and the period from the URI are supported",
+        "Изменить" to "Edit",
+        "Новый код через" to "New code in",
+        "Запись «" to "Entry “",
     )
 }
 

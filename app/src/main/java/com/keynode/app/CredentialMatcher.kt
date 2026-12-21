@@ -40,7 +40,6 @@ object CredentialMatcher {
         }
     }
 
-    /** Treat www.example.com and example.com as the same website, without wildcard subdomains. */
     private fun comparableWebHost(host: String): String = host.removePrefix("www.")
 
     private fun normalizeHost(host: String): String? {

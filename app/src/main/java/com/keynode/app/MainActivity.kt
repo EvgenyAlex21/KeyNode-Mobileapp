@@ -98,6 +98,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanner
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
 import android.graphics.Bitmap
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -168,9 +172,11 @@ private const val REQUEST_EXPORT_ATTACHMENT = 0x4B02
 private const val REQUEST_EXPORT_XLSX = 0x4B03
 private const val REQUEST_EXPORT_KBX = 0x4B04
 private const val REQUEST_IMPORT_BACKUP = 0x4B05
+private const val REQUEST_EXPORT_CSV = 0x4B06
+private const val REQUEST_EXPORT_ZIP = 0x4B07
 
 private enum class AuthScreen { LOGIN, REGISTER, RECOVERY, RESET_PIN }
-private enum class Page { VAULT, SETTINGS, DETAIL, SECURITY, GROUPS, GROUP_DETAIL, PASSKEYS, EDITOR }
+private enum class Page { VAULT, SETTINGS, DETAIL, SECURITY, GROUPS, GROUP_DETAIL, PASSKEYS, AUTHENTICATOR, EDITOR }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -210,6 +216,8 @@ fun KeyNodeApp() {
     var selectedCollectionId by remember { mutableStateOf<String?>(null) }
     var openedGroup by remember { mutableStateOf<VaultGroup?>(null) }
     var editorReturnPage by remember { mutableStateOf(Page.VAULT) }
+    var editorInitialType by remember { mutableStateOf(EntryType.LOGIN) }
+    var scannedOtpValue by remember { mutableStateOf<String?>(null) }
     var entryGroupPreset by remember { mutableStateOf<VaultGroup?>(null) }
     var detailReturnPage by remember { mutableStateOf(Page.VAULT) }
     var entryTypeFilter by remember { mutableStateOf<EntryType?>(null) }
@@ -255,6 +263,28 @@ fun KeyNodeApp() {
     var currentVault by remember { mutableStateOf<Vault?>(null) }
     var pendingRecoveryKey by remember { mutableStateOf<ByteArray?>(null) }
     var showRecoveryInput by remember { mutableStateOf(false) }
+
+    fun launchOtpQrScanner() {
+        runCatching {
+            val options = GmsBarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                .enableAutoZoom()
+                .build()
+            val scanner: GmsBarcodeScanner = GmsBarcodeScanning.getClient(activity, options)
+            scanner.startScan()
+                .addOnSuccessListener { barcode: Barcode ->
+                    val value = barcode.rawValue?.trim().orEmpty()
+                    if (value.isNotBlank()) scannedOtpValue = value
+                    else notice = "В QR-коде нет данных. Введите секрет вручную."
+                }
+                .addOnCanceledListener { }
+                .addOnFailureListener { error: Exception ->
+                    notice = "Не удалось прочитать QR-код: ${error.message ?: "проверьте Google Play Services"}"
+                }
+        }.onFailure {
+            notice = "Сканер QR-кодов недоступен. Вставьте ссылку otpauth://totp или Base32-секрет вручную."
+        }
+    }
 
     fun findExistingProfile(name: String): String? {
         val entered = name.trim()
@@ -483,6 +513,83 @@ fun KeyNodeApp() {
             notice = "Не удалось открыть окно сохранения Excel: ${it.message ?: it::class.java.simpleName}"
         }
     }
+    fun handleCsvExportResult(uri: Uri?) {
+        if (uri != null && !backupBusy) {
+            backupBusy = true
+            backupStage = "Подготовка CSV"
+            Log.i(BACKUP_LOG_TAG, "CSV export started")
+            coroutineScope.launch {
+                var bytes: ByteArray? = null
+                try {
+                    bytes = withContext(Dispatchers.IO) { PasswordCsvExporter.toByteArray(entries) }
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes!!) }
+                            ?: error("Не удалось открыть файл для записи")
+                    }
+                    Log.i(BACKUP_LOG_TAG, "CSV export completed")
+                    notice = "CSV-файл сохранён. Он содержит пароли и секреты 2FA в открытом виде; записи аутентификатора также включены. Храните файл безопасно."
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (t: Throwable) {
+                    Log.e(BACKUP_LOG_TAG, "CSV export failed", t)
+                    notice = "Экспорт CSV не выполнен: ${t.message ?: t::class.java.simpleName}."
+                } finally {
+                    bytes?.fill(0)
+                    backupBusy = false
+                    backupStage = ""
+                }
+            }
+        }
+    }
+    fun launchCsvExportPicker() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/csv"
+            putExtra(Intent.EXTRA_TITLE, "KeyNode-export_${backupTimestamp()}.csv")
+        }
+        activity.launchDocumentActivity(intent, REQUEST_EXPORT_CSV) { resultCode, data ->
+            handleCsvExportResult(if (resultCode == android.app.Activity.RESULT_OK) data?.data else null)
+        }
+    }
+    fun handleZipExportResult(uri: Uri?) {
+        if (uri != null && !backupBusy) {
+            backupBusy = true
+            backupStage = "Создание ZIP-архива"
+            Log.i(BACKUP_LOG_TAG, "ZIP export started")
+            coroutineScope.launch {
+                var bytes: ByteArray? = null
+                try {
+                    bytes = withContext(Dispatchers.IO) { PasswordCsvArchiveExporter.toByteArray(entries) }
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes!!) }
+                            ?: error("Не удалось открыть файл для записи")
+                    }
+                    Log.i(BACKUP_LOG_TAG, "ZIP export completed")
+                    notice = "ZIP-архив сохранён: внутри passwords.csv с паролями и записями 2FA. Архив не зашифрован и не включает Passkeys и вложения."
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (t: Throwable) {
+                    Log.e(BACKUP_LOG_TAG, "ZIP export failed", t)
+                    notice = "Экспорт ZIP не выполнен: ${t.message ?: t::class.java.simpleName}."
+                } finally {
+                    bytes?.fill(0)
+                    backupBusy = false
+                    backupStage = ""
+                }
+            }
+        }
+    }
+    fun launchZipExportPicker() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, "KeyNode-export_${backupTimestamp()}.zip")
+        }
+        activity.launchDocumentActivity(intent, REQUEST_EXPORT_ZIP) { resultCode, data ->
+            handleZipExportResult(if (resultCode == android.app.Activity.RESULT_OK) data?.data else null)
+        }
+    }
+
     fun handleEncryptedExportResult(uri: Uri?) {
         if (uri != null && !backupBusy) {
             val passphrase = exportPassword.toCharArray()
@@ -612,10 +719,10 @@ fun KeyNodeApp() {
                                 Log.i(BACKUP_LOG_TAG, "Import format detected: XLSX")
                                 val importedCount = withContext(Dispatchers.IO) {
                                     val imported = ExcelWorkbook.read(ByteArrayInputStream(bytes))
-                                    vault.replaceAll(imported)
-                                    imported.size
+                                    val (added, duplicates) = vault.appendImported(imported)
+                                    added to duplicates
                                 }
-                                "Импортировано записей из Excel: $importedCount. XLSX не содержит вложений и Passkeys; данные текущего хранилища заменены."
+                                "Импорт Excel завершён: добавлено ${importedCount.first}, точных дубликатов пропущено ${importedCount.second}. Существующие записи, папки, 2FA и вложения не затираются. XLSX не включает Passkeys и вложения."
                             }
                             else -> {
                                 backupStage = "Разбор CSV браузера или менеджера паролей"
@@ -986,6 +1093,8 @@ fun KeyNodeApp() {
                 Page.EDITOR -> {
                     editing = null
                     entryGroupPreset = null
+                    editorInitialType = EntryType.LOGIN
+                    scannedOtpValue = null
                     page = editorReturnPage
                 }
                 Page.DETAIL -> {
@@ -997,6 +1106,7 @@ fun KeyNodeApp() {
                     openedGroup = null
                 }
                 Page.PASSKEYS -> page = Page.SETTINGS
+                Page.AUTHENTICATOR -> page = Page.VAULT
                 Page.SETTINGS, Page.SECURITY, Page.GROUPS -> page = Page.VAULT
                 Page.VAULT -> navigatedBack = false
             }
@@ -1320,10 +1430,12 @@ fun KeyNodeApp() {
                 )
                 visiblePage == Page.GROUP_DETAIL && openedGroup != null -> GroupEntriesContent(
                     group = openedGroup!!,
-                    entries = entries,
+                    entries = entries.filter { it.type != EntryType.AUTHENTICATOR },
                     onOpenEntry = { entry -> selected = entry; detailReturnPage = Page.GROUP_DETAIL; page = Page.DETAIL },
                     onAddEntry = {
                         editing = null
+                        editorInitialType = EntryType.LOGIN
+                        scannedOtpValue = null
                         entryGroupPreset = openedGroup
                         editorReturnPage = Page.GROUP_DETAIL
                         page = Page.EDITOR
@@ -1350,8 +1462,54 @@ fun KeyNodeApp() {
                     },
                     onBack = { page = Page.SETTINGS }
                 )
+                visiblePage == Page.AUTHENTICATOR -> AuthenticatorContent(
+                    entries = entries.filter { it.type == EntryType.AUTHENTICATOR },
+                    onBack = { page = Page.VAULT },
+                    onAdd = {
+                        editing = null
+                        entryGroupPreset = null
+                        editorInitialType = EntryType.AUTHENTICATOR
+                        scannedOtpValue = null
+                        editorReturnPage = Page.AUTHENTICATOR
+                        page = Page.EDITOR
+                    },
+                    onEdit = { entry ->
+                        editing = entry
+                        entryGroupPreset = null
+                        editorInitialType = EntryType.AUTHENTICATOR
+                        scannedOtpValue = null
+                        editorReturnPage = Page.AUTHENTICATOR
+                        page = Page.EDITOR
+                    },
+                    onDelete = { entry ->
+                        runCatching {
+                            currentVault?.delete(entry.id) ?: error("Хранилище закрыто")
+                            entries = currentVault?.list().orEmpty()
+                            notice = "Код аутентификатора удалён."
+                        }.onFailure { notice = it.message ?: "Не удалось удалить код" }
+                    },
+                    onCopy = { value ->
+                        val clipboardLabel = "KeyNode:${UUID.randomUUID()}"
+                        val clip = ClipData.newPlainText(clipboardLabel, value)
+                        clip.description.extras = PersistableBundle().apply {
+                            val sensitiveExtra = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                ClipDescription.EXTRA_IS_SENSITIVE
+                            } else "android.content.extra.IS_SENSITIVE"
+                            putBoolean(sensitiveExtra, true)
+                        }
+                        clipboard.setPrimaryClip(clip)
+                        copiedSecret = value
+                        copiedClipboardLabel = clipboardLabel
+                        clipboardRevision += 1
+                        notice = "Одноразовый код скопирован. Буфер обмена будет очищен через 30 секунд."
+                    }
+                )
                 visiblePage == Page.EDITOR -> EntryEditorScreen(
                     old = editing,
+                    initialType = editorInitialType,
+                    scannedOtpValue = scannedOtpValue,
+                    onConsumeScannedOtp = { scannedOtpValue = null },
+                    onScanOtp = ::launchOtpQrScanner,
                     folders = folders,
                     collections = collections,
                     presetGroup = entryGroupPreset,
@@ -1386,6 +1544,8 @@ fun KeyNodeApp() {
                             collections = currentVault?.listGroups(GroupKind.COLLECTION).orEmpty()
                             editing = null
                             entryGroupPreset = null
+                            editorInitialType = EntryType.LOGIN
+                            scannedOtpValue = null
                             if (editorReturnPage == Page.DETAIL && selected != null) {
                                 selected = entries.firstOrNull { it.id == selected!!.id }
                                 page = if (selected == null) Page.VAULT else Page.DETAIL
@@ -1396,7 +1556,11 @@ fun KeyNodeApp() {
                             if (entry.type == EntryType.LOGIN && entry.site.isNotBlank()) coroutineScope.launch {
                                 if (runCatching { FaviconStore.fetchAfterSave(context, entry.site) }.getOrDefault(false)) faviconRevision++
                             }
-                            notice = if (entry.type == EntryType.SECURE_NOTE) "Заметка сохранена." else "Запись сохранена."
+                            notice = when (entry.type) {
+                                EntryType.SECURE_NOTE -> "Заметка сохранена."
+                                EntryType.AUTHENTICATOR -> "Одноразовый код сохранён."
+                                EntryType.LOGIN -> "Запись сохранена."
+                            }
                         }.onFailure { notice = it.message ?: "Не удалось сохранить запись" }
                     },
                     onSaveAndAttach = { entry ->
@@ -1418,6 +1582,8 @@ fun KeyNodeApp() {
                     onDismiss = {
                         editing = null
                         entryGroupPreset = null
+                        editorInitialType = EntryType.LOGIN
+                        scannedOtpValue = null
                         page = editorReturnPage
                     }
                 )
@@ -1467,7 +1633,7 @@ fun KeyNodeApp() {
                     }
                 )
                 else -> VaultContent(
-                    entries = entries,
+                    entries = entries.filter { it.type != EntryType.AUTHENTICATOR },
                     folders = folders,
                     collections = collections,
                     selectedFolderId = selectedFolderId,
@@ -1481,8 +1647,9 @@ fun KeyNodeApp() {
                     onSearch = { search = it },
                     onSettings = { page = Page.SETTINGS },
                     onManageGroups = { page = Page.GROUPS },
+                    onAuthenticator = { page = Page.AUTHENTICATOR },
                     onLock = ::lockVault,
-                    onAdd = { editing = null; entryGroupPreset = null; editorReturnPage = Page.VAULT; page = Page.EDITOR },
+                    onAdd = { editing = null; entryGroupPreset = null; editorInitialType = EntryType.LOGIN; editorReturnPage = Page.VAULT; page = Page.EDITOR },
                     onOpen = { selected = it; detailReturnPage = Page.VAULT; page = Page.DETAIL },
                     onDeleteMany = { ids ->
                         runCatching {
@@ -1528,7 +1695,7 @@ fun KeyNodeApp() {
                                 enabled = !backupBusy
                             )
                             Text(
-                                "Excel (.xlsx) создаёт открытую таблицу без шифрования — используйте только при необходимости и храните отдельно.",
+                                "XLSX, CSV и ZIP не шифруются. CSV и ZIP содержат пароли и все секреты 2FA; ZIP включает passwords.csv. Эти форматы не содержат Passkeys и вложения. Для полной резервной копии используйте .kbx.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1563,11 +1730,37 @@ fun KeyNodeApp() {
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(15.dp)
                             ) { Text("Экспортировать Excel") }
+                            OutlinedButton(
+                                enabled = !backupBusy,
+                                onClick = {
+                                    showExportDialog = false
+                                    runCatching { launchCsvExportPicker() }
+                                        .onFailure {
+                                            Log.e(BACKUP_LOG_TAG, "Cannot launch CSV export picker", it)
+                                            notice = "Не удалось открыть окно сохранения CSV: ${it.message}"
+                                        }
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                                shape = RoundedCornerShape(15.dp)
+                            ) { Text("Экспортировать CSV") }
+                            OutlinedButton(
+                                enabled = !backupBusy,
+                                onClick = {
+                                    showExportDialog = false
+                                    runCatching { launchZipExportPicker() }
+                                        .onFailure {
+                                            Log.e(BACKUP_LOG_TAG, "Cannot launch ZIP export picker", it)
+                                            notice = "Не удалось открыть окно сохранения ZIP: ${it.message}"
+                                        }
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                                shape = RoundedCornerShape(15.dp)
+                            ) { Text("Экспортировать ZIP") }
                             TextButton(
                                 enabled = !backupBusy,
                                 onClick = { showExportDialog = false },
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                            ) { Text("Отмена") }
+                            ) { Text(LocalizedText(LocalizedText("Отмена"))) }
                         }
                     },
                     confirmButton = {},
@@ -1649,7 +1842,7 @@ fun KeyNodeApp() {
                             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
                         ) { Text("Удалить безвозвратно") }
                     },
-                    dismissButton = { TextButton(onClick = { showWipeDialog = false }) { Text("Отмена") } }
+                    dismissButton = { TextButton(onClick = { showWipeDialog = false }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
                 )
             }
             if (credentialChange.isNotBlank()) {
@@ -1789,7 +1982,7 @@ fun KeyNodeApp() {
                             }
                         }) { Text(if (authBusy) "Обработка…" else "Сохранить") }
                     },
-                    dismissButton = { TextButton(enabled = !authBusy, onClick = { credentialChange = "" }) { Text("Отмена") } }
+                    dismissButton = { TextButton(enabled = !authBusy, onClick = { credentialChange = "" }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
                 )
             }
             if (showImportPasswordDialog) {
@@ -1848,8 +2041,8 @@ fun KeyNodeApp() {
                                             when (EncryptedBackup.versionOf(encrypted)) {
                                                 1 -> {
                                                     val imported = ExcelWorkbook.read(ByteArrayInputStream(payload))
-                                                    vault.replaceAll(imported)
-                                                    "Импортировано записей: ${imported.size}. Старая копия .kbx не содержит вложений и Passkeys."
+                                                    val (added, duplicates) = vault.appendImported(imported)
+                                                    "Импортировано записей из старой копии .kbx: добавлено $added, точных дубликатов пропущено $duplicates. Текущее хранилище сохранено."
                                                 }
                                                 2 -> {
                                                     val snapshot = VaultBackupArchive.read(payload)
@@ -1892,7 +2085,7 @@ fun KeyNodeApp() {
                             }
                         }) { Text(if (backupBusy) "Обработка…" else "Расшифровать и импортировать") }
                     },
-                    dismissButton = { TextButton(enabled = !backupBusy, onClick = { showImportPasswordDialog = false; importPassword = ""; pendingEncryptedImport?.fill(0); pendingEncryptedImport = null }) { Text("Отмена") } }
+                    dismissButton = { TextButton(enabled = !backupBusy, onClick = { showImportPasswordDialog = false; importPassword = ""; pendingEncryptedImport?.fill(0); pendingEncryptedImport = null }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
                 )
             }
             if (notice.isNotBlank()) {
@@ -2265,7 +2458,7 @@ private fun VaultContent(
     onFolderFilter: (String?) -> Unit, onCollectionFilter: (String?) -> Unit,
     entryTypeFilter: EntryType?, onEntryTypeFilter: (EntryType?) -> Unit,
     iconRevision: Int, search: String, onSearch: (String) -> Unit,
-    onSettings: () -> Unit, onManageGroups: () -> Unit, onLock: () -> Unit,
+    onSettings: () -> Unit, onManageGroups: () -> Unit, onAuthenticator: () -> Unit, onLock: () -> Unit,
     onAdd: () -> Unit, onOpen: (Entry) -> Unit, onDeleteMany: (Set<Long>) -> Unit,
     onSecurityCheck: () -> Unit
 ) {
@@ -2360,22 +2553,34 @@ private fun VaultContent(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = onSecurityCheck,
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                         shape = RoundedCornerShape(16.dp),
                         border = ButtonDefaults.outlinedButtonBorder.copy(width = 1.dp)
                     ) {
-                        Icon(Icons.Default.Security, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Аудит")
+                        Icon(Icons.Default.Security, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Аудит", fontSize = 11.sp, maxLines = 1, softWrap = false)
                     }
                     OutlinedButton(
                         onClick = onManageGroups,
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                         shape = RoundedCornerShape(16.dp)
                     ) {
-                        Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Папки")
+                        Icon(Icons.Default.Folder, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Папка", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onAuthenticator,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Icon(Icons.Default.Lock, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("2FA", fontSize = 11.sp, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -2563,9 +2768,9 @@ private fun VaultContent(
                         }
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                ) { Text("Удалить") }
+                ) { Text(LocalizedText(LocalizedText("Удалить"))) }
             },
-            dismissButton = { TextButton(onClick = { showBulkDeleteDialog = false }) { Text("Отмена") } }
+            dismissButton = { TextButton(onClick = { showBulkDeleteDialog = false }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
         )
     }
 }
@@ -2631,6 +2836,198 @@ private fun EntryIcon(entry: Entry, modifier: Modifier = Modifier, iconRevision:
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun AuthenticatorContent(
+    entries: List<Entry>,
+    onBack: () -> Unit,
+    onAdd: () -> Unit,
+    onEdit: (Entry) -> Unit,
+    onDelete: (Entry) -> Unit,
+    onCopy: (String) -> Unit
+) {
+    var deleting by remember { mutableStateOf<Entry?>(null) }
+    val sortedEntries = remember(entries) { entries.sortedBy { it.title.lowercase(Locale.ROOT) } }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.Default.ArrowBack, contentDescription = LocalizedText("Назад"))
+                    }
+                },
+                title = {
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(LocalizedText("Аутентификатор"), fontWeight = FontWeight.Bold)
+                        Text(LocalizedText("Одноразовые коды"), style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onAdd) {
+                        Icon(Icons.Default.Add, contentDescription = LocalizedText(LocalizedText("Добавить код")), tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = onAdd,
+                shape = RoundedCornerShape(18.dp),
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary
+            ) { Icon(Icons.Default.Add, contentDescription = LocalizedText(LocalizedText("Добавить код"))) }
+        },
+        containerColor = MaterialTheme.colorScheme.background
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 100.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(LocalizedText("Коды подтверждения"), style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Text(
+                            LocalizedText("Добавляйте аккаунты через QR-код настройки 2FA или секретный ключ. Коды обновляются автоматически."),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f)
+                        )
+                        Text(LocalizedText("${entries.size} ${if (entries.size == 1) "аккаунт" else "аккаунтов"}"),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    }
+                }
+            }
+            if (sortedEntries.isEmpty()) {
+                item {
+                    Box(Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(42.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(LocalizedText("Пока нет кодов 2FA"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text(LocalizedText("Нажмите +, чтобы добавить первый аккаунт"), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            } else {
+                items(sortedEntries, key = { it.id }) { entry ->
+                    AuthenticatorCodeCard(
+                        entry = entry,
+                        onCopy = onCopy,
+                        onEdit = { onEdit(entry) },
+                        onDelete = { deleting = entry }
+                    )
+                }
+            }
+        }
+    }
+
+    deleting?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text(LocalizedText("Удалить код?")) },
+            text = { Text(LocalizedText(LocalizedText("Запись «${entry.title}» будет удалена из защищённого хранилища."))) },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleting = null
+                    onDelete(entry)
+                }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                    Text(LocalizedText(LocalizedText("Удалить")))
+                }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
+        )
+    }
+}
+
+@Composable
+private fun AuthenticatorCodeCard(
+    entry: Entry,
+    onCopy: (String) -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val provisioning = remember(entry.totpSecret) {
+        runCatching { TotpGenerator.parse(entry.totpSecret) }.getOrNull()
+    }
+    val currentCode by produceState<TotpGenerator.Code?>(initialValue = null, key1 = entry.id, key2 = entry.totpSecret) {
+        while (true) {
+            value = runCatching { TotpGenerator.current(entry.totpSecret) }.getOrNull()
+            delay(1_000)
+        }
+    }
+    val period = provisioning?.period ?: 30
+    val remaining = currentCode?.secondsRemaining ?: 0
+    val progress = if (period > 0) (remaining.toFloat() / period).coerceIn(0f, 1f) else 0f
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(entry.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val subtitle = listOf(
+                        entry.username.ifBlank { provisioning?.account.orEmpty() },
+                        entry.site.ifBlank { provisioning?.issuer.orEmpty() }
+                    ).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                    if (subtitle.isNotBlank()) {
+                        Text(subtitle, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                IconButton(onClick = onEdit) {
+                    Icon(Icons.Default.Edit, contentDescription = LocalizedText("Изменить"), tint = MaterialTheme.colorScheme.primary)
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(Icons.Default.Delete, contentDescription = LocalizedText(LocalizedText("Удалить")), tint = MaterialTheme.colorScheme.error)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    currentCode?.value?.let { if (it.length == 6) "${it.take(3)} ${it.drop(3)}" else "${it.take(4)} ${it.drop(4)}" } ?: "------",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 2.sp
+                )
+                IconButton(onClick = { currentCode?.value?.let(onCopy) }, enabled = currentCode != null) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = LocalizedText("Копировать одноразовый код"),
+                        tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+            Box(
+                Modifier.fillMaxWidth().height(5.dp).clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Box(
+                    Modifier.fillMaxWidth(progress).height(5.dp).clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+            }
+            Text(
+                when {
+                    currentCode == null -> LocalizedText("Проверьте секрет TOTP")
+                    else -> LocalizedText("Новый код через ${currentCode!!.secondsRemaining} с")
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun EntryDetail(
     entry: Entry, iconRevision: Int, attachments: List<AttachmentInfo>,
     onAddAttachment: () -> Unit, onExportAttachment: (AttachmentInfo) -> Unit,
@@ -2653,7 +3050,7 @@ private fun EntryDetail(
                 },
                 actions = {
                     IconButton(onClick = onEdit) { Icon(Icons.Default.Edit, contentDescription = LocalizedText("Редактировать")) }
-                    IconButton(onClick = { showDeleteDialog = true }) { Icon(Icons.Default.Delete, contentDescription = LocalizedText("Удалить")) }
+                    IconButton(onClick = { showDeleteDialog = true }) { Icon(Icons.Default.Delete, contentDescription = LocalizedText(LocalizedText(LocalizedText("Удалить")))) }
                 }
             )
         }
@@ -2828,9 +3225,9 @@ private fun EntryDetail(
                         onDelete()
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                ) { Text("Удалить") }
+                ) { Text(LocalizedText(LocalizedText("Удалить"))) }
             },
-            dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text("Отмена") } }
+            dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
         )
     }
 }
@@ -3015,7 +3412,7 @@ private fun GroupsContent(
                     if (onSave(selectedKind, draftName.trim())) showCreateDialog = false
                 }) { Text("Создать") }
             },
-            dismissButton = { TextButton(onClick = { showCreateDialog = false }) { Text("Отмена") } }
+            dismissButton = { TextButton(onClick = { showCreateDialog = false }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
         )
     }
 
@@ -3026,9 +3423,9 @@ private fun GroupsContent(
             text = { Text("«${group.name}» будет удалена. Записи останутся в хранилище, но потеряют эту привязку.") },
             confirmButton = {
                 TextButton(onClick = { onDelete(group); pendingDelete = null },
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Удалить") }
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(LocalizedText(LocalizedText("Удалить"))) }
             },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Отмена") } }
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
         )
     }
 }
@@ -3310,8 +3707,8 @@ private fun PasskeysContent(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Удалить Passkey?") },
             text = { Text("Ключ для ${item.rpId} будет удалён из текущего профиля KeyNode. Чтобы полностью отключить вход этим ключом, удалите его также в настройках аккаунта самого сервиса.") },
-            confirmButton = { TextButton(onClick = { onDelete(item); pendingDelete = null }) { Text("Удалить") } },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Отмена") } }
+            confirmButton = { TextButton(onClick = { onDelete(item); pendingDelete = null }) { Text(LocalizedText(LocalizedText("Удалить"))) } },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text(LocalizedText(LocalizedText("Отмена"))) } }
         )
     }
 }
@@ -3959,6 +4356,10 @@ private fun SettingSwitch(label: String, checked: Boolean, onChecked: (Boolean) 
 @Composable
 private fun EntryEditorScreen(
     old: Entry?,
+    initialType: EntryType = EntryType.LOGIN,
+    scannedOtpValue: String? = null,
+    onConsumeScannedOtp: () -> Unit = {},
+    onScanOtp: () -> Unit = {},
     folders: List<VaultGroup>,
     collections: List<VaultGroup>,
     presetGroup: VaultGroup? = null,
@@ -3971,12 +4372,13 @@ private fun EntryEditorScreen(
     onDismiss: () -> Unit
 ) {
     var title by remember(old?.id) { mutableStateOf(old?.title.orEmpty()) }
+    var titleManuallyEdited by remember(old?.id) { mutableStateOf(old != null && old.title.isNotBlank()) }
     var site by remember(old?.id) { mutableStateOf(old?.site.orEmpty()) }
     var username by remember(old?.id) { mutableStateOf(old?.username.orEmpty()) }
     var password by remember(old?.id) { mutableStateOf(old?.password.orEmpty()) }
     var note by remember(old?.id) { mutableStateOf(old?.note.orEmpty()) }
     var totpSecret by remember(old?.id) { mutableStateOf(old?.totpSecret.orEmpty()) }
-    var type by remember(old?.id) { mutableStateOf(old?.type ?: EntryType.LOGIN) }
+    var type by remember(old?.id, initialType) { mutableStateOf(old?.type ?: initialType) }
     var folderName by remember(old?.id, presetGroup?.id) {
         mutableStateOf(old?.folderName ?: presetGroup?.takeIf { it.kind == GroupKind.FOLDER }?.name.orEmpty())
     }
@@ -4002,6 +4404,25 @@ private fun EntryEditorScreen(
     val passwordValid = password.isNotBlank()
     val noteValid = note.isNotBlank()
 
+    LaunchedEffect(scannedOtpValue) {
+        val scanned = scannedOtpValue?.trim()?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        totpSecret = scanned
+        runCatching { TotpGenerator.parse(scanned) }
+            .onSuccess { provisioning ->
+                if (!titleManuallyEdited) {
+                    title = listOf(provisioning.issuer, provisioning.account)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" — ")
+                        .ifBlank { "Новый аутентификатор" }
+                }
+                if (site.isBlank()) site = provisioning.issuer
+                if (username.isBlank()) username = provisioning.account
+                validation = "QR-код распознан. Проверьте название и сохраните запись."
+            }
+            .onFailure { validation = it.message ?: "QR-код не содержит корректный TOTP-секрет." }
+        onConsumeScannedOtp()
+    }
+
     fun buildEntry(): Entry? {
         validation = ""
         when {
@@ -4010,16 +4431,17 @@ private fun EntryEditorScreen(
             type == EntryType.LOGIN && site.isBlank() -> validation = "Укажите адрес сайта или package приложения."
             type == EntryType.LOGIN && !isValidSiteOrPackage(site) -> validation = "Введите корректный URL сайта или package ID приложения."
             type == EntryType.LOGIN && password.isBlank() -> validation = "Введите пароль."
+            type == EntryType.AUTHENTICATOR && totpSecret.isBlank() -> validation = "Добавьте TOTP-секрет или отсканируйте QR-код."
         }
         if (validation.isNotBlank()) return null
-        val normalizedTotp = if (type == EntryType.LOGIN && totpSecret.isNotBlank()) {
-            runCatching { TotpGenerator.extractSecret(totpSecret) }.getOrElse {
-                validation = it.message ?: "Проверьте секрет 2FA."
+        val normalizedTotp = if (type != EntryType.SECURE_NOTE && totpSecret.isNotBlank()) {
+            runCatching { TotpGenerator.normalizeForStorage(totpSecret) }.getOrElse {
+                validation = it.message ?: "Проверьте секрет TOTP."
                 return null
             }
         } else ""
-        return if (type == EntryType.SECURE_NOTE) {
-            Entry(
+        return when (type) {
+            EntryType.SECURE_NOTE -> Entry(
                 id = old?.id ?: 0L,
                 title = title.trim(),
                 note = note.trim(),
@@ -4027,8 +4449,18 @@ private fun EntryEditorScreen(
                 folderName = folderName,
                 collectionName = collectionName
             )
-        } else {
-            Entry(
+            EntryType.AUTHENTICATOR -> Entry(
+                id = old?.id ?: 0L,
+                title = title.trim(),
+                site = site.trim(),
+                username = username.trim(),
+                note = note.trim(),
+                totpSecret = normalizedTotp,
+                type = type,
+                folderName = "",
+                collectionName = ""
+            )
+            EntryType.LOGIN -> Entry(
                 id = old?.id ?: 0L,
                 title = title.trim(),
                 site = site.trim(),
@@ -4051,7 +4483,11 @@ private fun EntryEditorScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                         Text(if (old == null) "Новая запись" else "Редактирование")
                         Text(
-                            if (type == EntryType.LOGIN) "Учётные данные" else "Личная заметка",
+                            when (type) {
+                                EntryType.LOGIN -> "Учётные данные"
+                                EntryType.SECURE_NOTE -> "Личная заметка"
+                                EntryType.AUTHENTICATOR -> "Одноразовые коды 2FA"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -4076,7 +4512,7 @@ private fun EntryEditorScreen(
                         onClick = onDismiss,
                         modifier = Modifier.weight(1f).heightIn(min = 50.dp),
                         shape = RoundedCornerShape(16.dp)
-                    ) { Text("Отмена") }
+                    ) { Text(LocalizedText(LocalizedText("Отмена"))) }
                     Button(
                         onClick = {
                             buildEntry()?.let(onSave)
@@ -4105,6 +4541,10 @@ private fun EntryEditorScreen(
                     if (type == EntryType.SECURE_NOTE) colors.primary else colors.surfaceContainerHigh,
                     animationSpec = tween(190), label = "NoteTypeButtonColor"
                 )
+                val authenticatorButtonColor by animateColorAsState(
+                    if (type == EntryType.AUTHENTICATOR) colors.primary else colors.surfaceContainerHigh,
+                    animationSpec = tween(190), label = "AuthenticatorTypeButtonColor"
+                )
                 val loginContentColor by animateColorAsState(
                     if (type == EntryType.LOGIN) colors.onPrimary else colors.onSurface,
                     animationSpec = tween(190), label = "LoginTypeContentColor"
@@ -4112,6 +4552,10 @@ private fun EntryEditorScreen(
                 val noteContentColor by animateColorAsState(
                     if (type == EntryType.SECURE_NOTE) colors.onPrimary else colors.onSurface,
                     animationSpec = tween(190), label = "NoteTypeContentColor"
+                )
+                val authenticatorContentColor by animateColorAsState(
+                    if (type == EntryType.AUTHENTICATOR) colors.onPrimary else colors.onSurface,
+                    animationSpec = tween(190), label = "AuthenticatorTypeContentColor"
                 )
                 Card(
                     modifier = Modifier.fillMaxWidth().animateContentSize(),
@@ -4123,17 +4567,25 @@ private fun EntryEditorScreen(
                         Text("Тип записи", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                             color = colors.onPrimaryContainer)
                         if (old == null) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                 Button(
                                     onClick = { type = EntryType.LOGIN; validation = "" },
                                     modifier = Modifier.weight(1f).animateContentSize(),
+                                    contentPadding = PaddingValues(horizontal = 5.dp, vertical = 10.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = loginButtonColor, contentColor = loginContentColor)
-                                ) { Text("Логин и пароль") }
+                                ) { Text("Пароль", maxLines = 1) }
                                 Button(
                                     onClick = { type = EntryType.SECURE_NOTE; validation = "" },
                                     modifier = Modifier.weight(1f).animateContentSize(),
+                                    contentPadding = PaddingValues(horizontal = 5.dp, vertical = 10.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = noteButtonColor, contentColor = noteContentColor)
-                                ) { Text("Заметка") }
+                                ) { Text("Заметка", maxLines = 1) }
+                                Button(
+                                    onClick = { type = EntryType.AUTHENTICATOR; validation = "" },
+                                    modifier = Modifier.weight(1f).animateContentSize(),
+                                    contentPadding = PaddingValues(horizontal = 5.dp, vertical = 10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = authenticatorButtonColor, contentColor = authenticatorContentColor)
+                                ) { Text("2FA", fontSize = 11.sp, maxLines = 1, softWrap = false) }
                             }
                         } else {
                             Surface(
@@ -4143,7 +4595,11 @@ private fun EntryEditorScreen(
                             ) {
                                 Row(Modifier.padding(horizontal = 14.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        if (type == EntryType.LOGIN) "Логин и пароль" else "Заметка",
+                                        when (type) {
+                                            EntryType.LOGIN -> "Логин и пароль"
+                                            EntryType.SECURE_NOTE -> "Заметка"
+                                            EntryType.AUTHENTICATOR -> "Аутентификатор"
+                                        },
                                         modifier = Modifier.weight(1f),
                                         fontWeight = FontWeight.SemiBold,
                                         color = colors.onSurface
@@ -4164,45 +4620,55 @@ private fun EntryEditorScreen(
                 ) {
                     OutlinedTextField(
                         value = title,
-                        onValueChange = { title = it },
+                        onValueChange = {
+                            title = it
+                            titleManuallyEdited = it.isNotBlank()
+                        },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Название *") },
-                        placeholder = { Text("Например, Личный кабинет") },
+                        label = { Text(LocalizedText(if (type == EntryType.AUTHENTICATOR) "Название 2FA *" else "Название *")) },
+                        placeholder = {
+                            Text(LocalizedText(
+                                if (type == EntryType.AUTHENTICATOR) "Можно ввести вручную или заполнить сканированием QR-кода"
+                                else "Например, Личный кабинет"
+                            ))
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(15.dp),
                         interactionSource = titleInteraction,
                         isError = titleFocused && !titleValid,
                         supportingText = if (titleFocused) ({
-                            Text(if (titleValid) "✓ Название задано" else "Обязательное поле",
+                            Text(LocalizedText(if (titleValid) "✓ Название задано" else "Обязательное поле"),
                                 color = if (titleValid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                         }) else null
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                        OutlinedButton(
-                            onClick = { pickingGroup = GroupKind.FOLDER },
-                            modifier = Modifier.weight(1f).heightIn(min = 50.dp),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(Icons.Default.Folder, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text(folderName.ifBlank { "Папка" }, maxLines = 1)
+                    if (type != EntryType.AUTHENTICATOR) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                            OutlinedButton(
+                                onClick = { pickingGroup = GroupKind.FOLDER },
+                                modifier = Modifier.weight(1f).heightIn(min = 50.dp),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Default.Folder, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text(folderName.ifBlank { "Папка" }, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { pickingGroup = GroupKind.COLLECTION },
+                                modifier = Modifier.weight(1f).heightIn(min = 50.dp),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Default.CollectionsBookmark, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text(collectionName.ifBlank { "Коллекция" }, maxLines = 1)
+                            }
                         }
-                        OutlinedButton(
-                            onClick = { pickingGroup = GroupKind.COLLECTION },
-                            modifier = Modifier.weight(1f).heightIn(min = 50.dp),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(Icons.Default.CollectionsBookmark, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text(collectionName.ifBlank { "Коллекция" }, maxLines = 1)
+                        if (folders.isEmpty() || collections.isEmpty()) {
+                            Text(
+                                "Папки и коллекции можно создать на главном экране в разделе «Папки».",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                    }
-                    if (folders.isEmpty() || collections.isEmpty()) {
-                        Text(
-                            "Папки и коллекции можно создать на главном экране в разделе «Папки».",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }
@@ -4314,6 +4780,79 @@ private fun EntryEditorScreen(
                                 )
                             }) else null
                         )
+                    }
+                }
+            } else if (type == EntryType.AUTHENTICATOR) {
+                item {
+                    EditorSection(
+                        title = "Сервисы и аккаунт",
+                        description = "Укажите сервис и имя аккаунта, чтобы быстро находить нужный код."
+                    ) {
+                        OutlinedTextField(
+                            value = site,
+                            onValueChange = { site = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text(LocalizedText("Сервис или сайт · необязательно")) },
+                            placeholder = { Text(LocalizedText("Например, GitHub или example.com")) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(15.dp)
+                        )
+                        OutlinedTextField(
+                            value = username,
+                            onValueChange = { username = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text(LocalizedText("Аккаунт · необязательно")) },
+                            placeholder = { Text(LocalizedText("Email или имя пользователя")) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(15.dp)
+                        )
+                    }
+                }
+                item {
+                    EditorSection(
+                        title = "Секрет одноразового кода",
+                        description = "Отсканируйте QR-код, который сайт показывает при настройке приложения-аутентификатора, или вставьте Base32-секрет / ссылку otpauth://totp."
+                    ) {
+                        OutlinedButton(
+                            onClick = onScanOtp,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Security, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(LocalizedText("Сканировать QR-код"))
+                        }
+                        OutlinedTextField(
+                            value = totpSecret,
+                            onValueChange = { totpSecret = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text(LocalizedText("Base32-секрет или otpauth URI *")) },
+                            placeholder = { Text(LocalizedText("JBSWY3DPEHPK3PXP или otpauth://totp/…")) },
+                            minLines = 3,
+                            shape = RoundedCornerShape(15.dp),
+                            interactionSource = totpInteraction,
+                            isError = totpFocused && !totpValid,
+                            supportingText = if (totpFocused || totpSecret.isNotBlank()) ({
+                                Text(
+                                    LocalizedText(when {
+                                        totpSecret.isBlank() -> "Поле обязательно для записи аутентификатора"
+                                        totpValid -> "✓ Секрет распознан. Поддерживаются SHA1/SHA256/SHA512, 6/8 цифр и период из URI"
+                                        else -> "Введите корректный Base32-секрет или ссылку otpauth://totp"
+                                    }),
+                                    color = if (totpValid && totpSecret.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                )
+                            }) else null
+                        )
+                        if (note.isNotBlank() || type == EntryType.AUTHENTICATOR) {
+                            OutlinedTextField(
+                                value = note,
+                                onValueChange = { note = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text(LocalizedText("Заметка · необязательно")) },
+                                minLines = 2,
+                                shape = RoundedCornerShape(15.dp)
+                            )
+                        }
                     }
                 }
             } else {
@@ -4457,9 +4996,9 @@ private fun EditorSection(
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(LocalizedText(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             if (!description.isNullOrBlank()) {
-                Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(LocalizedText(description), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             content()
         }

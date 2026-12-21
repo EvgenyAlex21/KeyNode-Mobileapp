@@ -71,8 +71,6 @@ class AutofillAuthActivity : FragmentActivity() {
         val biometricAvailable = BiometricManager.from(this)
             .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
         val authenticate: () -> Unit = {
-            // Authentication UI must be started only after this Activity is resumed; launching
-            // BiometricPrompt from onCreate can race window attachment on the first attempt.
             lifecycleScope.launch {
                 lifecycle.whenResumed {
                     if (!isFinishing) {
@@ -82,8 +80,6 @@ class AutofillAuthActivity : FragmentActivity() {
             }
             Unit
         }
-        // On first use, go directly from account selection to PIN/biometric authentication.
-        // A separate warning is reserved for an unexpected change to a previously trusted signer.
         if (previouslyPinnedFingerprint != null && previouslyPinnedFingerprint != sourceFingerprint) {
             showOriginConfirmation(authenticate)
         } else {
@@ -299,9 +295,6 @@ class AutofillAuthActivity : FragmentActivity() {
                     )
             } ?: return cancel("Выбранная запись больше не подходит для этого сайта или приложения")
 
-            // This Activity authenticates a Dataset (not the whole FillResponse), so return
-            // exactly one fully populated Dataset. Android immediately fills the selected
-            // account instead of reopening the account chooser after PIN/biometric succeeds.
             val dataset = buildFillDataset(selected)
             val result = Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset)
             result.putExtras(Bundle.EMPTY)

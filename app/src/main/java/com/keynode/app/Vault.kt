@@ -240,15 +240,35 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
 
     fun appendImported(importedEntries: List<Entry>): Pair<Int, Int> {
         require(importedEntries.size <= 5_000) { "Превышен лимит импортируемых записей: 5000" }
-        val existingKeys = list().mapTo(HashSet()) { importDedupeKey(it) }
+        val knownByIdentity = list().associateByTo(mutableMapOf(), EntryImportMerge::identityKey)
         var inserted = 0
         var duplicates = 0
         val db = writableDatabase
         db.beginTransaction()
         try {
             importedEntries.forEach { entry ->
-                val key = importDedupeKey(entry)
-                if (!existingKeys.add(key)) {
+                val key = EntryImportMerge.identityKey(entry)
+                val existing = knownByIdentity[key]
+                if (existing != null) {
+                    if (entry.totpSecret.isNotBlank() && entry.totpSecret != existing.totpSecret &&
+                        existing.type in setOf(EntryType.LOGIN, EntryType.AUTHENTICATOR)) {
+                        val encryptedTitle = if (existing.type == EntryType.AUTHENTICATOR && entry.title.isNotBlank()) {
+                            encrypt(entry.title.trim())
+                        } else null
+                        if (encryptedTitle != null) {
+                            db.execSQL(
+                                "UPDATE entries SET totp_secret=?, title=? WHERE id=?",
+                                arrayOf<Any?>(encrypt(entry.totpSecret), encryptedTitle, existing.id)
+                            )
+                            knownByIdentity[key] = existing.copy(title = entry.title.trim(), totpSecret = entry.totpSecret)
+                        } else {
+                            db.execSQL(
+                                "UPDATE entries SET totp_secret=? WHERE id=?",
+                                arrayOf<Any?>(encrypt(entry.totpSecret), existing.id)
+                            )
+                            knownByIdentity[key] = existing.copy(totpSecret = entry.totpSecret)
+                        }
+                    }
                     duplicates += 1
                     return@forEach
                 }
@@ -262,6 +282,7 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
                         entry.type.name, folderId, collectionId
                     )
                 )
+                knownByIdentity[key] = entry
                 inserted += 1
             }
             db.setTransactionSuccessful()
@@ -272,17 +293,11 @@ class Vault(context: Context, profileId: String, masterKey: ByteArray? = null) :
         return inserted to duplicates
     }
 
-    private fun importDedupeKey(entry: Entry): String = listOf(
-        entry.type.name,
-        entry.title.trim().lowercase(Locale.ROOT),
-        entry.site.trim().lowercase(Locale.ROOT),
-        entry.username.trim().lowercase(Locale.ROOT),
-        entry.password,
-        entry.note,
-        entry.totpSecret,
-        entry.folderName.trim().lowercase(Locale.ROOT),
-        entry.collectionName.trim().lowercase(Locale.ROOT)
-    ).joinToString("\u0000")
+    fun replaceAllPreservingTwoFactor(importedEntries: List<Entry>) {
+        require(importedEntries.size <= 5_000) { "Превышен лимит записей" }
+        val merged = EntryImportMerge.preserveTwoFactor(importedEntries, list())
+        replaceAll(merged)
+    }
 
     override fun replaceAll(entries: List<Entry>) {
         require(entries.size <= 5_000) { "Превышен лимит записей" }
@@ -710,7 +725,7 @@ interface VaultRepository {
     fun replaceAll(entries: List<Entry>)
 }
 
-enum class EntryType { LOGIN, SECURE_NOTE }
+enum class EntryType { LOGIN, SECURE_NOTE, AUTHENTICATOR }
 enum class GroupKind { FOLDER, COLLECTION }
 
 data class VaultGroup(val id: String = "", val name: String, val kind: GroupKind)
