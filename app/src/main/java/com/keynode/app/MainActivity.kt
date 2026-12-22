@@ -2168,25 +2168,19 @@ private fun AuthContent(
     Column(
         Modifier
             .fillMaxSize()
+            .safeDrawingPadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 28.dp)
-            .navigationBarsPadding(),
+            .padding(horizontal = 24.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Box(
-            Modifier
+        Image(
+            painterResource(com.keynode.app.R.drawable.keynode_icon_foreground),
+            contentDescription = LocalizedText("Логотип KeyNode"),
+            modifier = Modifier
                 .size(124.dp)
                 .clip(RoundedCornerShape(34.dp))
-                .background(scheme.primaryContainer),
-            contentAlignment = Alignment.Center
-        ) {
-            Image(
-                painterResource(com.keynode.app.R.drawable.keynode_icon_foreground),
-                contentDescription = LocalizedText("Логотип KeyNode"),
-                modifier = Modifier.size(104.dp)
-            )
-        }
+        )
         Spacer(Modifier.height(20.dp))
         Text(
             "KEYNODE",

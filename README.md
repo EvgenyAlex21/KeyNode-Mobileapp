@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/keynode-icon.png" width="156" alt="Логотип KeyNode" />
+  <img src="docs/assets/keynode-logo.png" width="156" alt="Логотип KeyNode" />
 </p>
 
 <h1 align="center">KeyNode</h1>
@@ -176,7 +176,7 @@ KeyNode/
 │   │   └── build.gradle.kts
 │   ├── src/test/java/com/keynode/app/              # JVM unit-тесты
 │   └── build.gradle.kts
-├── docs/assets/keynode-icon.png                    # логотип README
+├── docs/assets/keynode-logo.png                    # логотип README
 ├── gradle/wrapper/                                 # Gradle Wrapper
 ├── build.gradle.kts
 ├── gradle.properties
